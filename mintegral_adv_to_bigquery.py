@@ -38,7 +38,7 @@ MINTEGRAL_ADV_ACCESS_KEY = os.environ["MINTEGRAL_ADV_ACCESS_KEY"]
 GCP_PROJECT              = os.environ["GCP_PROJECT"]
 BQ_DATASET               = os.environ.get("BQ_DATASET", "mintegral_adv_data")
 GCP_CREDENTIALS_JSON     = os.environ["GCP_CREDENTIALS_JSON"]
-LOOKBACK_DAYS            = int(os.environ.get("LOOKBACK_DAYS", "30"))
+LOOKBACK_DAYS            = int(os.environ.get("LOOKBACK_DAYS", "7"))
 
 REPORT_BASE_URL    = "https://ss-api.mintegral.com/api/v2/reports/data"
 STRUCTURE_BASE_URL = "https://ss-api.mintegral.com"
@@ -232,7 +232,7 @@ def fetch_adv_report(start_date, end_date, dimension_option):
         "type":             1,
     }
     log.info(f"  Generating: {dimension_option or 'daily'} {start_date}→{end_date}")
-    max_wait = 120
+    max_wait = 300  # 5 minutes — large datasets take longer
     waited   = 0
     while waited < max_wait:
         headers = get_headers()
@@ -316,12 +316,21 @@ def fetch_adv_performance_daily():
     log.info("Fetching Advertiser Performance Daily...")
     start, end = get_date_range()
     rows = []
-    for r in fetch_in_chunks("", start, end):
-        rows.append({
-            "date": parse_date(r.get("Date", "")),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
+    # Daily total has no dimension — Date field comes back empty
+    # Fetch day by day instead to get proper dates
+    current = start
+    while current <= end:
+        chunk_end = min(current + timedelta(days=6), end)
+        for r in fetch_adv_report(current, chunk_end, ""):
+            date_val = r.get("Date") or r.get("date") or str(current)
+            if not date_val or date_val == "":
+                date_val = str(current)
+            rows.append({
+                "date": parse_date(date_val),
+                **build_kpi(r),
+                "_ingested_at": now_ts(),
+            })
+        current = chunk_end + timedelta(days=1)
     return rows
 
 def fetch_adv_by_campaign():
@@ -569,14 +578,33 @@ def main():
     for t in SCHEMAS:
         ensure_table(bq, t)
 
-    log.info("── Reporting ──")
-    load_to_bq(bq, "adv_performance_daily", fetch_adv_performance_daily())
-    load_to_bq(bq, "adv_by_campaign",       fetch_adv_by_campaign())
-    load_to_bq(bq, "adv_by_offer",          fetch_adv_by_offer())
-    load_to_bq(bq, "adv_by_location",       fetch_adv_by_location())
-    load_to_bq(bq, "adv_by_creative",       fetch_adv_by_creative())
-    load_to_bq(bq, "adv_by_adtype",         fetch_adv_by_adtype())
-    load_to_bq(bq, "adv_by_package",        fetch_adv_by_package())
+    log.info("── Reporting (parallel) ──")
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    report_tasks = {
+        "adv_performance_daily": fetch_adv_performance_daily,
+        "adv_by_campaign":       fetch_adv_by_campaign,
+        "adv_by_offer":          fetch_adv_by_offer,
+        "adv_by_location":       fetch_adv_by_location,
+        "adv_by_creative":       fetch_adv_by_creative,
+        "adv_by_adtype":         fetch_adv_by_adtype,
+        "adv_by_package":        fetch_adv_by_package,
+    }
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(fn): name for name, fn in report_tasks.items()}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                results[name] = future.result()
+                log.info(f"  Finished fetching {name}: {len(results[name])} rows")
+            except Exception as e:
+                log.error(f"  Failed {name}: {e}")
+                results[name] = []
+
+    for name, rows in results.items():
+        load_to_bq(bq, name, rows)
 
     log.info("── Structure ──")
     load_to_bq(bq, "campaigns",       fetch_campaigns())
