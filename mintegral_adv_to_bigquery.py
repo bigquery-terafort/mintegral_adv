@@ -1,32 +1,20 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE
-======================================================
-Pulls everything from Mintegral Advertiser API (adv.mintegral.com)
-
+Mintegral Advertiser → BigQuery  ·  COMPLETE FINAL PIPELINE
+=============================================================
 Auth: Headers — access-key, token=md5(api_key+md5(timestamp)), timestamp
-API: Two-step for reporting — type=1 to generate, type=2 to download
-     Direct GET for structure endpoints
+Reporting API: Two-step async (type=1 generate, type=2 download CSV)
+Structure API: Direct GET with pagination (limit 50 per page)
 
-Tables:
-  REPORTING (7):
-  1. adv_performance_daily     — daily totals
-  2. adv_by_campaign           — by campaign
-  3. adv_by_offer              — by offer
-  4. adv_by_location           — by country
-  5. adv_by_creative           — by creative
-  6. adv_by_adtype             — by ad type
-  7. adv_by_package            — by publisher app
-
-  STRUCTURE (5):
-  8.  campaigns                — all campaigns + settings
-  9.  offers                   — all offers + bids + budgets
-  10. creatives                — all uploaded creatives
-  11. audiences                — custom audience lists
-  12. account_balance          — account balance history
+Tables (14 total):
+  REPORTING (7):  adv_performance_daily, adv_by_campaign, adv_by_offer,
+                  adv_by_location, adv_by_creative, adv_by_adtype, adv_by_package
+  STRUCTURE (5):  campaigns, offers, creatives, audiences, account_balance
+  EXTRA (2):      creative_sets, app_names
 """
 
 import os, json, logging, hashlib, requests, time, io, csv
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from google.cloud import bigquery
 from google.oauth2 import service_account
 
@@ -40,472 +28,498 @@ BQ_DATASET               = os.environ.get("BQ_DATASET", "mintegral_adv_data")
 GCP_CREDENTIALS_JSON     = os.environ["GCP_CREDENTIALS_JSON"]
 LOOKBACK_DAYS            = int(os.environ.get("LOOKBACK_DAYS", "7"))
 
-REPORT_BASE_URL    = "https://ss-api.mintegral.com/api/v2/reports/data"
-STRUCTURE_BASE_URL = "https://ss-api.mintegral.com"
+REPORT_URL = "https://ss-api.mintegral.com/api/v2/reports/data"
+API_URL    = "https://ss-api.mintegral.com"
 
-# ─── BQ SCHEMAS ───────────────────────────────────────────────────────────────
-def base_kpi():
+# ─── SCHEMAS ──────────────────────────────────────────────────────────────────
+def kpi():
     return [
-        bigquery.SchemaField("impression",   "INTEGER"),
-        bigquery.SchemaField("click",        "INTEGER"),
-        bigquery.SchemaField("conversion",   "INTEGER"),
-        bigquery.SchemaField("spend",        "FLOAT"),
-        bigquery.SchemaField("ecpm",         "FLOAT"),
-        bigquery.SchemaField("cpc",          "FLOAT"),
-        bigquery.SchemaField("ctr",          "FLOAT"),
-        bigquery.SchemaField("cvr",          "FLOAT"),
-        bigquery.SchemaField("ivr",          "FLOAT"),
-        bigquery.SchemaField("cpi",          "FLOAT"),
+        bigquery.SchemaField("impression",  "INTEGER"),
+        bigquery.SchemaField("click",       "INTEGER"),
+        bigquery.SchemaField("conversion",  "INTEGER"),
+        bigquery.SchemaField("spend",       "FLOAT"),
+        bigquery.SchemaField("ecpm",        "FLOAT"),
+        bigquery.SchemaField("cpc",         "FLOAT"),
+        bigquery.SchemaField("ctr",         "FLOAT"),
+        bigquery.SchemaField("cvr",         "FLOAT"),
+        bigquery.SchemaField("ivr",         "FLOAT"),
+        bigquery.SchemaField("cpi",         "FLOAT"),
     ]
 
 SCHEMAS = {
     "adv_performance_daily": [
-        bigquery.SchemaField("date",         "DATE"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at", "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_campaign": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_package", "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_package","STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_offer": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("offer_id",         "STRING"),
-        bigquery.SchemaField("offer_name",       "STRING"),
-        bigquery.SchemaField("offer_uuid",       "STRING"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_package", "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("offer_id",        "STRING"),
+        bigquery.SchemaField("offer_name",      "STRING"),
+        bigquery.SchemaField("offer_uuid",      "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_package","STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_location": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("location",         "STRING"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_package", "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("location",        "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_package","STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_creative": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("creative_id",      "STRING"),
-        bigquery.SchemaField("creative_name",    "STRING"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_package", "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("creative_id",     "STRING"),
+        bigquery.SchemaField("creative_name",   "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_package","STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_adtype": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("ad_type",          "STRING"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_package", "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("ad_type",         "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_package","STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "adv_by_package": [
-        bigquery.SchemaField("date",         "DATE"),
-        bigquery.SchemaField("package_name", "STRING"),
-        bigquery.SchemaField("sub_id",       "STRING"),
-        bigquery.SchemaField("campaign_id",  "STRING"),
-        *base_kpi(),
-        bigquery.SchemaField("_ingested_at", "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("package_name",    "STRING"),
+        bigquery.SchemaField("sub_id",          "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        *kpi(),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
-    # ── Structure Tables ──────────────────────────────────────────────────────
     "campaigns": [
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("campaign_name",    "STRING"),
-        bigquery.SchemaField("status",           "STRING"),
-        bigquery.SchemaField("budget",           "FLOAT"),
-        bigquery.SchemaField("daily_budget",     "FLOAT"),
-        bigquery.SchemaField("bid_type",         "STRING"),
-        bigquery.SchemaField("target_goal",      "STRING"),
-        bigquery.SchemaField("created_time",     "STRING"),
-        bigquery.SchemaField("updated_time",     "STRING"),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_name",   "STRING"),
+        bigquery.SchemaField("package_name",    "STRING"),
+        bigquery.SchemaField("platform",        "STRING"),
+        bigquery.SchemaField("status",          "STRING"),
+        bigquery.SchemaField("promotion_type",  "STRING"),
+        bigquery.SchemaField("category",        "STRING"),
+        bigquery.SchemaField("preview_url",     "STRING"),
+        bigquery.SchemaField("maintain_by",     "STRING"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "offers": [
-        bigquery.SchemaField("offer_id",         "STRING"),
-        bigquery.SchemaField("offer_name",       "STRING"),
-        bigquery.SchemaField("campaign_id",      "STRING"),
-        bigquery.SchemaField("package_name",     "STRING"),
-        bigquery.SchemaField("platform",         "STRING"),
-        bigquery.SchemaField("status",           "STRING"),
-        bigquery.SchemaField("bid",              "FLOAT"),
-        bigquery.SchemaField("budget",           "FLOAT"),
-        bigquery.SchemaField("daily_budget",     "FLOAT"),
-        bigquery.SchemaField("target_countries", "STRING"),
-        bigquery.SchemaField("bid_type",         "STRING"),
-        bigquery.SchemaField("optimization_goal","STRING"),
-        bigquery.SchemaField("tracking_url",     "STRING"),
-        bigquery.SchemaField("preview_url",      "STRING"),
-        bigquery.SchemaField("created_time",     "STRING"),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("offer_id",        "STRING"),
+        bigquery.SchemaField("offer_name",      "STRING"),
+        bigquery.SchemaField("offer_uuid",      "STRING"),
+        bigquery.SchemaField("campaign_id",     "STRING"),
+        bigquery.SchemaField("campaign_name",   "STRING"),
+        bigquery.SchemaField("status",          "STRING"),
+        bigquery.SchemaField("bid_type",        "STRING"),
+        bigquery.SchemaField("bid_rate",        "FLOAT"),
+        bigquery.SchemaField("country_code",    "STRING"),
+        bigquery.SchemaField("start_time",      "STRING"),
+        bigquery.SchemaField("end_time",        "STRING"),
+        bigquery.SchemaField("tracking_method", "STRING"),
+        bigquery.SchemaField("click_url",       "STRING"),
+        bigquery.SchemaField("target_ad_type",  "STRING"),
+        bigquery.SchemaField("currency",        "STRING"),
+        bigquery.SchemaField("maintain_by",     "STRING"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "creatives": [
-        bigquery.SchemaField("creative_id",      "STRING"),
-        bigquery.SchemaField("creative_name",    "STRING"),
-        bigquery.SchemaField("creative_type",    "STRING"),
-        bigquery.SchemaField("width",            "INTEGER"),
-        bigquery.SchemaField("height",           "INTEGER"),
-        bigquery.SchemaField("duration",         "INTEGER"),
-        bigquery.SchemaField("file_size",        "INTEGER"),
-        bigquery.SchemaField("status",           "STRING"),
-        bigquery.SchemaField("url",              "STRING"),
-        bigquery.SchemaField("created_time",     "STRING"),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("creative_id",     "STRING"),
+        bigquery.SchemaField("creative_name",   "STRING"),
+        bigquery.SchemaField("creative_type",   "STRING"),
+        bigquery.SchemaField("width",           "INTEGER"),
+        bigquery.SchemaField("height",          "INTEGER"),
+        bigquery.SchemaField("duration",        "INTEGER"),
+        bigquery.SchemaField("file_size",       "INTEGER"),
+        bigquery.SchemaField("status",          "STRING"),
+        bigquery.SchemaField("url",             "STRING"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "audiences": [
-        bigquery.SchemaField("audience_id",      "STRING"),
-        bigquery.SchemaField("audience_name",    "STRING"),
-        bigquery.SchemaField("audience_type",    "STRING"),
-        bigquery.SchemaField("status",           "STRING"),
-        bigquery.SchemaField("user_count",       "INTEGER"),
-        bigquery.SchemaField("created_time",     "STRING"),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("audience_id",     "STRING"),
+        bigquery.SchemaField("audience_name",   "STRING"),
+        bigquery.SchemaField("audience_type",   "STRING"),
+        bigquery.SchemaField("status",          "STRING"),
+        bigquery.SchemaField("user_count",      "INTEGER"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
     "account_balance": [
-        bigquery.SchemaField("date",             "DATE"),
-        bigquery.SchemaField("balance",          "FLOAT"),
-        bigquery.SchemaField("currency",         "STRING"),
-        bigquery.SchemaField("credit_limit",     "FLOAT"),
-        bigquery.SchemaField("_ingested_at",     "TIMESTAMP"),
+        bigquery.SchemaField("date",            "DATE"),
+        bigquery.SchemaField("balance",         "FLOAT"),
+        bigquery.SchemaField("currency",        "STRING"),
+        bigquery.SchemaField("credit_limit",    "FLOAT"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
+    ],
+    "creative_sets": [
+        bigquery.SchemaField("creative_set_id", "STRING"),
+        bigquery.SchemaField("name",            "STRING"),
+        bigquery.SchemaField("offer_id",        "STRING"),
+        bigquery.SchemaField("status",          "STRING"),
+        bigquery.SchemaField("creative_ids",    "STRING"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
+    ],
+    "app_names": [
+        bigquery.SchemaField("package_name",    "STRING"),
+        bigquery.SchemaField("app_name",        "STRING"),
+        bigquery.SchemaField("platform",        "STRING"),
+        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
 }
 
-# ─── AUTH HELPERS ─────────────────────────────────────────────────────────────
+# ─── HELPERS ──────────────────────────────────────────────────────────────────
 def safe_float(v):
-    try: return float(v) if v not in (None,"","-","N/A") else None
+    try: return float(v) if v not in (None, "", "-", "N/A", "OPEN") else None
     except: return None
 
 def safe_int(v):
-    try: return int(float(v)) if v not in (None,"","-","N/A") else None
+    try: return int(float(v)) if v not in (None, "", "-", "N/A") else None
     except: return None
 
-def now_ts(): return datetime.utcnow().isoformat()
+def now_ts():
+    return datetime.utcnow().isoformat()
 
 def make_token(ts):
     inner = hashlib.md5(str(ts).encode()).hexdigest()
     return hashlib.md5((MINTEGRAL_ADV_API_KEY + inner).encode()).hexdigest()
 
 def get_headers():
-    ts    = int(time.time())
+    ts = int(time.time())
     return {
         "access-key": MINTEGRAL_ADV_ACCESS_KEY,
         "token":      make_token(ts),
         "timestamp":  str(ts),
     }
 
-def parse_date(d):
-    s = str(d)
-    if len(s) == 8:
-        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
-    return s
-
-def build_kpi(r):
-    spend = safe_float(r.get("Spend")) or 0.0
-    convs = safe_int(r.get("Conversion")) or 0
-    return {
-        "impression":  safe_int(r.get("Impression")),
-        "click":       safe_int(r.get("Click")),
-        "conversion":  convs,
-        "spend":       spend,
-        "ecpm":        safe_float(r.get("Ecpm")),
-        "cpc":         safe_float(r.get("Cpc")),
-        "ctr":         safe_float(r.get("Ctr")),
-        "cvr":         safe_float(r.get("Cvr")),
-        "ivr":         safe_float(r.get("Ivr")),
-        "cpi":         round(spend/convs, 4) if convs else None,
-    }
-
-# ─── REPORTING API (two-step async) ───────────────────────────────────────────
-def fetch_adv_report(start_date, end_date, dimension_option):
-    params = {
-        "start_time":       str(start_date),
-        "end_time":         str(end_date),
-        "dimension_option": dimension_option,
-        "time_granularity": "daily",
-        "timezone":         "+0",
-        "type":             1,
-    }
-    log.info(f"  Generating: {dimension_option or 'daily'} {start_date}→{end_date}")
-    max_wait = 300  # 5 minutes — large datasets take longer
-    waited   = 0
-    while waited < max_wait:
-        headers = get_headers()
-        resp    = requests.get(REPORT_BASE_URL, params=params, headers=headers, timeout=60)
-        data    = resp.json()
-        code    = data.get("code")
-        if code == 200:
-            break
-        elif code in (201, 202):
-            log.info(f"  Waiting for data generation (code={code})...")
-            time.sleep(10)
-            waited += 10
-        else:
-            log.warning(f"  API error: {data}")
-            return []
-    if waited >= max_wait:
-        log.warning(f"  Timeout waiting for data")
-        return []
-    params["type"] = 2
-    headers = get_headers()
-    resp    = requests.get(REPORT_BASE_URL, params=params, headers=headers, timeout=120)
-    if resp.status_code != 200:
-        log.warning(f"  Download failed: {resp.status_code}")
-        return []
-    text = resp.text.strip()
-    if not text: return []
-    try:
-        rows = list(csv.DictReader(io.StringIO(text)))
-        log.info(f"  Downloaded {len(rows)} rows")
-        return rows
-    except Exception as e:
-        log.warning(f"  CSV parse error: {e}")
-        return []
-
-def fetch_in_chunks(dimension_option, start_date, end_date):
-    all_rows = []
-    current  = start_date
-    while current <= end_date:
-        chunk_end = min(current + timedelta(days=6), end_date)
-        rows = fetch_adv_report(current, chunk_end, dimension_option)
-        all_rows.extend(rows)
-        current = chunk_end + timedelta(days=1)
-    return all_rows
-
 def get_date_range():
     end   = datetime.utcnow().date() - timedelta(days=1)
     start = end - timedelta(days=LOOKBACK_DAYS - 1)
     return start, end
 
-# ─── STRUCTURE API (direct GET) ───────────────────────────────────────────────
-def structure_get(path, params=None):
-    """Direct GET for structure endpoints."""
-    url     = f"{STRUCTURE_BASE_URL}{path}"
-    headers = get_headers()
-    p       = {"page": 1, "per_page": 500}
-    if params: p.update(params)
-    all_data = []
-    while True:
-        try:
-            resp = requests.get(url, params=p, headers=headers, timeout=60)
-            data = resp.json()
-            if data.get("code") not in (200, "200"):
-                log.warning(f"  API error on {path}: {data.get('msg')}")
-                break
-            items = data.get("data", {})
-            if isinstance(items, dict):
-                items = items.get("list") or items.get("data") or items.get("lists") or []
-            if not items: break
-            all_data.extend(items)
-            page_count = data.get("data", {}).get("page_count", 1) if isinstance(data.get("data"), dict) else 1
-            if p["page"] >= page_count: break
-            p["page"] += 1
-            time.sleep(0.5)
-        except Exception as e:
-            log.warning(f"  Request error: {e}")
+def parse_date(d):
+    s = str(d).strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s if s else None
+
+def gf(r, *keys):
+    """Get field — try multiple key names."""
+    for k in keys:
+        v = r.get(k)
+        if v is not None and str(v).strip() not in ("", "-", "null", "None"):
+            return v
+    return None
+
+def build_kpi(r):
+    spend = safe_float(gf(r, "Spend", "spend", "cost")) or 0.0
+    convs = safe_int(gf(r, "Conversion", "conversion", "Install", "install")) or 0
+    return {
+        "impression": safe_int(gf(r, "Impression", "impression", "impressions")),
+        "click":      safe_int(gf(r, "Click", "click", "clicks")),
+        "conversion": convs,
+        "spend":      spend,
+        "ecpm":       safe_float(gf(r, "Ecpm", "ecpm", "eCPM")),
+        "cpc":        safe_float(gf(r, "Cpc", "cpc")),
+        "ctr":        safe_float(gf(r, "Ctr", "ctr")),
+        "cvr":        safe_float(gf(r, "Cvr", "cvr")),
+        "ivr":        safe_float(gf(r, "Ivr", "ivr")),
+        "cpi":        round(spend/convs, 4) if convs else None,
+    }
+
+# ─── REPORTING API ────────────────────────────────────────────────────────────
+def fetch_report_chunk(start_date, end_date, dimension_option):
+    """Two-step: type=1 to generate, type=2 to download CSV."""
+    params = {
+        "start_time":       str(start_date),
+        "end_time":         str(end_date),
+        "time_granularity": "daily",
+        "timezone":         "+0",
+        "type":             1,
+    }
+    if dimension_option:
+        params["dimension_option"] = dimension_option
+
+    log.info(f"  Generating: [{dimension_option or 'daily'}] {start_date}→{end_date}")
+
+    # Poll until ready (max 5 minutes)
+    for _ in range(30):
+        resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=60)
+        data = resp.json()
+        code = data.get("code")
+        if code == 200:
+            log.info(f"  Data ready!")
             break
-    return all_data
+        elif code in (201, 202):
+            time.sleep(10)
+        else:
+            log.warning(f"  API error: code={code} msg={data.get('msg')}")
+            return []
+    else:
+        log.warning(f"  Timeout after 5 minutes")
+        return []
+
+    # Download CSV
+    params["type"] = 2
+    resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=120)
+    if resp.status_code != 200:
+        log.warning(f"  Download failed: {resp.status_code}")
+        return []
+
+    text = resp.text.strip()
+    if not text:
+        return []
+
+    rows = list(csv.DictReader(io.StringIO(text)))
+    if rows:
+        log.info(f"  Downloaded {len(rows)} rows | cols: {list(rows[0].keys())[:8]}")
+    return rows
+
+def fetch_reporting(dimension_option):
+    """Fetch across full date range in 7-day chunks."""
+    start, end = get_date_range()
+    all_rows   = []
+    current    = start
+    while current <= end:
+        chunk_end = min(current + timedelta(days=6), end)
+        rows = fetch_report_chunk(current, chunk_end, dimension_option)
+        # Tag with chunk date as fallback for empty Date fields
+        for r in rows:
+            r["_chunk_start"] = str(current)
+        all_rows.extend(rows)
+        current = chunk_end + timedelta(days=1)
+    return all_rows
+
+def safe_date_from_row(r):
+    """Get date from row, fallback to chunk start date."""
+    d = gf(r, "Date", "date", "Day")
+    if d and str(d).strip():
+        return parse_date(str(d).strip())
+    return r.get("_chunk_start", "")
 
 # ─── REPORTING FETCH FUNCTIONS ────────────────────────────────────────────────
 def fetch_adv_performance_daily():
     log.info("Fetching Advertiser Performance Daily...")
-    start, end = get_date_range()
     rows = []
-    # Daily total has no dimension — Date field comes back empty
-    # Fetch day by day instead to get proper dates
-    current = start
-    while current <= end:
-        chunk_end = min(current + timedelta(days=6), end)
-        for r in fetch_adv_report(current, chunk_end, ""):
-            date_val = r.get("Date") or r.get("date") or str(current)
-            if not date_val or date_val == "":
-                date_val = str(current)
-            rows.append({
-                "date": parse_date(date_val),
-                **build_kpi(r),
-                "_ingested_at": now_ts(),
-            })
-        current = chunk_end + timedelta(days=1)
+    for r in fetch_reporting(""):
+        rows.append({
+            "date":         safe_date_from_row(r),
+            **build_kpi(r),
+            "_ingested_at": now_ts(),
+        })
     return rows
 
 def fetch_adv_by_campaign():
-    log.info("Fetching Advertiser by Campaign...")
-    start, end = get_date_range()
+    log.info("Fetching by Campaign...")
     rows = []
-    for r in fetch_in_chunks("Campaign,CampaignPackage", start, end):
+    for r in fetch_reporting("Campaign,CampaignPackage"):
         rows.append({
-            "date":             parse_date(r.get("Date", "")),
-            "campaign_id":      str(r.get("Campaign Id", "")),
-            "campaign_package": r.get("Campaign Package"),
+            "date":             safe_date_from_row(r),
+            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
 def fetch_adv_by_offer():
-    log.info("Fetching Advertiser by Offer...")
-    start, end = get_date_range()
+    log.info("Fetching by Offer...")
     rows = []
-    for r in fetch_in_chunks("Offer,Campaign,CampaignPackage", start, end):
+    for r in fetch_reporting("Offer,Campaign,CampaignPackage"):
         rows.append({
-            "date":             parse_date(r.get("Date", "")),
-            "offer_id":         str(r.get("Offer Id", "")),
-            "offer_name":       r.get("Offer Name"),
-            "offer_uuid":       r.get("Offer Uuid"),
-            "campaign_id":      str(r.get("Campaign Id", "")),
-            "campaign_package": r.get("Campaign Package"),
+            "date":             safe_date_from_row(r),
+            "offer_id":         str(gf(r, "Offer Id", "offer_id") or ""),
+            "offer_name":       gf(r, "Offer Name", "offer_name"),
+            "offer_uuid":       gf(r, "Offer Uuid", "offer_uuid", "uuid"),
+            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
 def fetch_adv_by_location():
-    log.info("Fetching Advertiser by Location...")
-    start, end = get_date_range()
+    log.info("Fetching by Location...")
     rows = []
-    for r in fetch_in_chunks("Location,Campaign,CampaignPackage", start, end):
+    for r in fetch_reporting("Location,Campaign,CampaignPackage"):
         rows.append({
-            "date":             parse_date(r.get("Date", "")),
-            "location":         r.get("Location"),
-            "campaign_id":      str(r.get("Campaign Id", "")),
-            "campaign_package": r.get("Campaign Package"),
+            "date":             safe_date_from_row(r),
+            "location":         gf(r, "Location", "location"),
+            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
 def fetch_adv_by_creative():
-    log.info("Fetching Advertiser by Creative...")
-    start, end = get_date_range()
+    log.info("Fetching by Creative...")
     rows = []
-    for r in fetch_in_chunks("Creative,Campaign,CampaignPackage", start, end):
+    for r in fetch_reporting("Creative,Campaign,CampaignPackage"):
         rows.append({
-            "date":             parse_date(r.get("Date", "")),
-            "creative_id":      str(r.get("Creative Id", "")),
-            "creative_name":    r.get("Creative Name"),
-            "campaign_id":      str(r.get("Campaign Id", "")),
-            "campaign_package": r.get("Campaign Package"),
+            "date":             safe_date_from_row(r),
+            "creative_id":      str(gf(r, "Creative Id", "creative_id") or ""),
+            "creative_name":    gf(r, "Creative Name", "creative_name"),
+            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
 def fetch_adv_by_adtype():
-    log.info("Fetching Advertiser by Ad Type...")
-    start, end = get_date_range()
+    log.info("Fetching by Ad Type...")
     rows = []
-    for r in fetch_in_chunks("AdType,Campaign,CampaignPackage", start, end):
+    for r in fetch_reporting("AdType,Campaign,CampaignPackage"):
         rows.append({
-            "date":             parse_date(r.get("Date", "")),
-            "ad_type":          r.get("Ad Type"),
-            "campaign_id":      str(r.get("Campaign Id", "")),
-            "campaign_package": r.get("Campaign Package"),
+            "date":             safe_date_from_row(r),
+            "ad_type":          gf(r, "Ad Type", "ad_type", "AdType"),
+            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
 def fetch_adv_by_package():
-    log.info("Fetching Advertiser by Publisher Package...")
-    start, end = get_date_range()
+    log.info("Fetching by Publisher Package...")
     rows = []
-    for r in fetch_in_chunks("Package,Sub,Campaign", start, end):
+    for r in fetch_reporting("Package,Sub,Campaign"):
         rows.append({
-            "date":         parse_date(r.get("Date", "")),
-            "package_name": r.get("Package Name"),
-            "sub_id":       r.get("Sub Id"),
-            "campaign_id":  str(r.get("Campaign Id", "")),
+            "date":         safe_date_from_row(r),
+            "package_name": gf(r, "Package Name", "package_name"),
+            "sub_id":       gf(r, "Sub Id", "sub_id"),
+            "campaign_id":  str(gf(r, "Campaign Id", "campaign_id") or ""),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
     return rows
 
-# ─── STRUCTURE FETCH FUNCTIONS ────────────────────────────────────────────────
+# ─── STRUCTURE API ────────────────────────────────────────────────────────────
+def structure_get_all(path, page_param="page", limit_param="limit", limit=50):
+    """Paginate through all pages of a structure endpoint."""
+    all_items = []
+    page = 1
+    while True:
+        headers = get_headers()
+        params  = {page_param: page, limit_param: limit}
+        try:
+            resp = requests.get(f"{API_URL}{path}", params=params, headers=headers, timeout=60)
+            data = resp.json()
+            code = str(data.get("code", ""))
+            if code not in ("200", "0"):
+                log.warning(f"  {path} error: code={code} msg={data.get('msg')} resp={str(data)[:200]}")
+                break
+            inner = data.get("data", {})
+            items = inner.get("list", []) if isinstance(inner, dict) else []
+            if not items:
+                break
+            all_items.extend(items)
+            total = inner.get("total", 0)
+            log.info(f"  {path} page={page} got={len(items)} total={total}")
+            if len(all_items) >= total or len(items) < limit:
+                break
+            page += 1
+            time.sleep(0.3)
+        except Exception as e:
+            log.warning(f"  {path} error: {e}")
+            break
+    return all_items
+
 def fetch_campaigns():
-    log.info("Fetching Campaign List...")
-    items = structure_get("/api/open/v1/campaigns")
+    log.info("Fetching Campaigns...")
+    items = structure_get_all("/api/open/v1/campaign", limit=50)
     rows  = []
     for c in items:
         rows.append({
-            "campaign_id":   str(c.get("id", "")),
-            "campaign_name": c.get("name"),
-            "status":        str(c.get("status", "")),
-            "budget":        safe_float(c.get("budget")),
-            "daily_budget":  safe_float(c.get("daily_budget")),
-            "bid_type":      str(c.get("bid_type", "")),
-            "target_goal":   str(c.get("target_goal", "")),
-            "created_time":  str(c.get("created_time", "")),
-            "updated_time":  str(c.get("updated_time", "")),
-            "_ingested_at":  now_ts(),
+            "campaign_id":    str(c.get("campaign_id", "")),
+            "campaign_name":  c.get("campaign_name"),
+            "package_name":   c.get("package_name"),
+            "platform":       c.get("platform"),
+            "status":         c.get("status"),
+            "promotion_type": c.get("promotion_type"),
+            "category":       c.get("category"),
+            "preview_url":    c.get("preview_url"),
+            "maintain_by":    c.get("maintain_by"),
+            "_ingested_at":   now_ts(),
         })
     log.info(f"  Fetched {len(rows)} campaigns")
     return rows
 
 def fetch_offers():
-    log.info("Fetching Offer List...")
-    items = structure_get("/api/open/v1/offers")
+    log.info("Fetching Offers...")
+    items = structure_get_all("/api/open/v1/offers", limit=50)
     rows  = []
     for o in items:
-        geo = o.get("geo") or []
+        budget = o.get("budget") or []
+        total_budget = None
+        daily_budget = None
+        if isinstance(budget, list) and budget:
+            b = budget[0]
+            total_budget = safe_float(b.get("total_budget"))
+            daily_budget = safe_float(b.get("daily_cap"))
+
         rows.append({
-            "offer_id":          str(o.get("id", "")),
-            "offer_name":        o.get("name"),
-            "campaign_id":       str(o.get("campaign_id", "")),
-            "package_name":      o.get("package_name"),
-            "platform":          o.get("platform"),
-            "status":            str(o.get("status", "")),
-            "bid":               safe_float(o.get("bid")),
-            "budget":            safe_float(o.get("budget")),
-            "daily_budget":      safe_float(o.get("daily_budget")),
-            "target_countries":  ",".join(geo) if isinstance(geo, list) else str(geo),
-            "bid_type":          str(o.get("bid_type", "")),
-            "optimization_goal": str(o.get("opt_target_type", "")),
-            "tracking_url":      o.get("tracking_url"),
-            "preview_url":       o.get("preview_url"),
-            "created_time":      str(o.get("created_time", "")),
-            "_ingested_at":      now_ts(),
+            "offer_id":       str(o.get("offer_id", "")),
+            "offer_name":     o.get("offer_name"),
+            "offer_uuid":     o.get("uuid"),
+            "campaign_id":    str(o.get("campaign_id", "")),
+            "campaign_name":  o.get("campaign_name"),
+            "status":         o.get("status"),
+            "bid_type":       o.get("bid_type"),
+            "bid_rate":       safe_float(o.get("bid_rate")),
+            "country_code":   o.get("country_code"),
+            "start_time":     o.get("start_time"),
+            "end_time":       o.get("end_time"),
+            "tracking_method":o.get("tracking_method"),
+            "click_url":      o.get("click_url"),
+            "target_ad_type": o.get("target_ad_type"),
+            "currency":       o.get("currency"),
+            "maintain_by":    o.get("maintain_by"),
+            "_ingested_at":   now_ts(),
         })
     log.info(f"  Fetched {len(rows)} offers")
     return rows
 
 def fetch_creatives():
-    log.info("Fetching Creative List...")
-    items = structure_get("/api/open/v1/creatives")
+    log.info("Fetching Creatives...")
+    items = structure_get_all("/api/open/v1/material", limit=50)
     rows  = []
     for c in items:
         rows.append({
-            "creative_id":   str(c.get("id", "")),
-            "creative_name": c.get("name"),
-            "creative_type": str(c.get("type", "")),
+            "creative_id":   str(c.get("material_id") or c.get("id") or ""),
+            "creative_name": c.get("material_name") or c.get("name"),
+            "creative_type": str(c.get("material_type") or c.get("type") or ""),
             "width":         safe_int(c.get("width")),
             "height":        safe_int(c.get("height")),
             "duration":      safe_int(c.get("duration")),
             "file_size":     safe_int(c.get("file_size")),
-            "status":        str(c.get("status", "")),
-            "url":           c.get("url"),
-            "created_time":  str(c.get("created_time", "")),
+            "status":        str(c.get("status") or ""),
+            "url":           c.get("url") or c.get("material_url"),
             "_ingested_at":  now_ts(),
         })
     log.info(f"  Fetched {len(rows)} creatives")
     return rows
 
 def fetch_audiences():
-    log.info("Fetching Audience List...")
-    items = structure_get("/api/open/v1/audience/list")
+    log.info("Fetching Audiences...")
+    items = structure_get_all("/api/open/v1/targetAudience", limit=50)
     rows  = []
     for a in items:
         rows.append({
-            "audience_id":   str(a.get("id", "")),
-            "audience_name": a.get("name"),
-            "audience_type": str(a.get("type", "")),
-            "status":        str(a.get("status", "")),
-            "user_count":    safe_int(a.get("user_count")),
-            "created_time":  str(a.get("created_time", "")),
+            "audience_id":   str(a.get("ta_id") or a.get("id") or ""),
+            "audience_name": a.get("ta_name") or a.get("name"),
+            "audience_type": str(a.get("ta_type") or a.get("type") or ""),
+            "status":        str(a.get("status") or ""),
+            "user_count":    safe_int(a.get("user_count") or a.get("ta_user_cnt")),
             "_ingested_at":  now_ts(),
         })
     log.info(f"  Fetched {len(rows)} audiences")
@@ -513,27 +527,70 @@ def fetch_audiences():
 
 def fetch_account_balance():
     log.info("Fetching Account Balance...")
-    headers = get_headers()
-    rows    = []
+    rows = []
     try:
         resp = requests.get(
-            f"{STRUCTURE_BASE_URL}/api/open/v1/account/balance",
-            headers=headers, timeout=30
-        ).json()
-        if resp.get("code") in (200, "200"):
-            data = resp.get("data", {})
+            f"{API_URL}/api/open/v1/account/balance",
+            headers=get_headers(), timeout=30
+        )
+        data = resp.json()
+        log.info(f"  Balance response: {data}")
+        if str(data.get("code")) in ("200", "0"):
+            d = data.get("data") or {}
             rows.append({
                 "date":         str(datetime.utcnow().date()),
-                "balance":      safe_float(data.get("balance")),
-                "currency":     data.get("currency", "USD"),
-                "credit_limit": safe_float(data.get("credit_limit")),
+                "balance":      safe_float(d.get("balance") or d.get("amount")),
+                "currency":     d.get("currency", "USD"),
+                "credit_limit": safe_float(d.get("credit_limit") or d.get("credit")),
                 "_ingested_at": now_ts(),
             })
     except Exception as e:
         log.warning(f"  Balance error: {e}")
     return rows
 
-# ─── BQ HELPERS ───────────────────────────────────────────────────────────────
+def fetch_creative_sets():
+    log.info("Fetching Creative Sets...")
+    items = structure_get_all("/api/open/v1/creativeSet", limit=50)
+    rows  = []
+    for cs in items:
+        creative_ids = cs.get("creative_ids") or cs.get("material_ids") or []
+        rows.append({
+            "creative_set_id": str(cs.get("creative_set_id") or cs.get("id") or ""),
+            "name":            cs.get("name") or cs.get("creative_set_name"),
+            "offer_id":        str(cs.get("offer_id") or ""),
+            "status":          str(cs.get("status") or ""),
+            "creative_ids":    json.dumps(creative_ids) if isinstance(creative_ids, list) else str(creative_ids),
+            "_ingested_at":    now_ts(),
+        })
+    log.info(f"  Fetched {len(rows)} creative sets")
+    return rows
+
+def fetch_app_names():
+    log.info("Fetching App Names...")
+    rows = []
+    try:
+        resp = requests.get(
+            f"{API_URL}/api/v2/reports/app_names",
+            headers=get_headers(), timeout=60
+        )
+        data = resp.json()
+        log.info(f"  App names response code: {data.get('code')}")
+        apps = data.get("data") or []
+        if isinstance(apps, dict):
+            apps = apps.get("list") or []
+        for a in apps:
+            rows.append({
+                "package_name": a.get("package_name") or a.get("bundle_id"),
+                "app_name":     a.get("app_name") or a.get("name"),
+                "platform":     a.get("platform") or a.get("os"),
+                "_ingested_at": now_ts(),
+            })
+    except Exception as e:
+        log.warning(f"  App names error: {e}")
+    log.info(f"  Fetched {len(rows)} app names")
+    return rows
+
+# ─── BIGQUERY ─────────────────────────────────────────────────────────────────
 def get_bq_client():
     creds = service_account.Credentials.from_service_account_info(
         json.loads(GCP_CREDENTIALS_JSON),
@@ -554,19 +611,22 @@ def ensure_table(client, name):
         client.create_table(bigquery.Table(ref, schema=SCHEMAS[name]))
 
 def load_to_bq(client, name, rows):
-    if not rows: log.info(f"  No rows for {name}"); return
+    if not rows:
+        log.info(f"  No rows for {name}")
+        return
     table_ref    = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
     BATCH_SIZE   = 200
     total_errors = []
     for i in range(0, len(rows), BATCH_SIZE):
-        batch = rows[i:i+BATCH_SIZE]
         try:
-            errs = client.insert_rows_json(table_ref, batch)
+            errs = client.insert_rows_json(table_ref, rows[i:i+BATCH_SIZE])
             if errs: total_errors.extend(errs[:2])
         except Exception as e:
             log.error(f"  Batch {i} failed: {e}")
-    if total_errors: log.error(f"BQ errors [{name}]: {total_errors[:2]}")
-    else: log.info(f"  ✅ {len(rows):,} rows → {name}")
+    if total_errors:
+        log.error(f"BQ errors [{name}]: {total_errors[:2]}")
+    else:
+        log.info(f"  ✅ {len(rows):,} rows → {name}")
 
 # ─── MAIN ──────────────────────────────────────────────────────────────────────
 def main():
@@ -578,9 +638,8 @@ def main():
     for t in SCHEMAS:
         ensure_table(bq, t)
 
+    # Run all 7 reporting tables in parallel (4 threads)
     log.info("── Reporting (parallel) ──")
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     report_tasks = {
         "adv_performance_daily": fetch_adv_performance_daily,
         "adv_by_campaign":       fetch_adv_by_campaign,
@@ -590,7 +649,6 @@ def main():
         "adv_by_adtype":         fetch_adv_by_adtype,
         "adv_by_package":        fetch_adv_by_package,
     }
-
     results = {}
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {executor.submit(fn): name for name, fn in report_tasks.items()}
@@ -598,22 +656,25 @@ def main():
             name = futures[future]
             try:
                 results[name] = future.result()
-                log.info(f"  Finished fetching {name}: {len(results[name])} rows")
+                log.info(f"  Finished {name}: {len(results[name])} rows")
             except Exception as e:
                 log.error(f"  Failed {name}: {e}")
                 results[name] = []
 
-    for name, rows in results.items():
-        load_to_bq(bq, name, rows)
+    for name in report_tasks:
+        load_to_bq(bq, name, results.get(name, []))
 
+    # Structure tables (sequential — smaller data)
     log.info("── Structure ──")
-    load_to_bq(bq, "campaigns",       fetch_campaigns())
-    load_to_bq(bq, "offers",          fetch_offers())
-    load_to_bq(bq, "creatives",       fetch_creatives())
-    load_to_bq(bq, "audiences",       fetch_audiences())
+    load_to_bq(bq, "campaigns",     fetch_campaigns())
+    load_to_bq(bq, "offers",        fetch_offers())
+    load_to_bq(bq, "creatives",     fetch_creatives())
+    load_to_bq(bq, "audiences",     fetch_audiences())
     load_to_bq(bq, "account_balance", fetch_account_balance())
+    load_to_bq(bq, "creative_sets", fetch_creative_sets())
+    load_to_bq(bq, "app_names",     fetch_app_names())
 
-    log.info("✅ Mintegral Advertiser sync complete! 12 tables loaded.")
+    log.info("✅ Mintegral Advertiser sync complete! 14 tables loaded.")
 
 if __name__ == "__main__":
     main()
