@@ -492,19 +492,27 @@ def fetch_offers():
 
 def fetch_creatives():
     log.info("Fetching Creatives...")
-    items = structure_get_all("/api/open/v1/materials", limit=50)
+    # Correct endpoint: /api/open/v1/creatives/source
+    items = structure_get_all("/api/open/v1/creatives/source", limit=200)
     rows  = []
     for c in items:
+        # resolution is like "1200x627" — parse width/height
+        resolution = c.get("resolution") or ""
+        width, height = None, None
+        if "x" in str(resolution):
+            parts = str(resolution).split("x")
+            width  = safe_int(parts[0])
+            height = safe_int(parts[1]) if len(parts) > 1 else None
         rows.append({
-            "creative_id":   str(c.get("material_id") or c.get("id") or ""),
-            "creative_name": c.get("material_name") or c.get("name"),
-            "creative_type": str(c.get("material_type") or c.get("type") or ""),
-            "width":         safe_int(c.get("width")),
-            "height":        safe_int(c.get("height")),
-            "duration":      safe_int(c.get("duration")),
-            "file_size":     safe_int(c.get("file_size")),
-            "status":        str(c.get("status") or ""),
-            "url":           c.get("url") or c.get("material_url"),
+            "creative_id":   c.get("creative_md5") or "",
+            "creative_name": c.get("creative_name"),
+            "creative_type": c.get("creative_type"),
+            "width":         width,
+            "height":        height,
+            "duration":      None,
+            "file_size":     safe_int(c.get("size")),
+            "status":        None,
+            "url":           None,
             "_ingested_at":  now_ts(),
         })
     log.info(f"  Fetched {len(rows)} creatives")
@@ -512,15 +520,16 @@ def fetch_creatives():
 
 def fetch_audiences():
     log.info("Fetching Audiences...")
-    items = structure_get_all("/api/open/v1/targetAudiences", limit=50)
+    # Correct endpoint: /api/open/v1/audience
+    items = structure_get_all("/api/open/v1/audience", limit=500)
     rows  = []
     for a in items:
         rows.append({
-            "audience_id":   str(a.get("ta_id") or a.get("id") or ""),
-            "audience_name": a.get("ta_name") or a.get("name"),
-            "audience_type": str(a.get("ta_type") or a.get("type") or ""),
-            "status":        str(a.get("status") or ""),
-            "user_count":    safe_int(a.get("user_count") or a.get("ta_user_cnt")),
+            "audience_id":   str(a.get("ta_id") or ""),
+            "audience_name": a.get("ta_name"),
+            "audience_type": str(a.get("ta_type") or ""),
+            "status":        str(a.get("area_type") or ""),
+            "user_count":    None,
             "_ingested_at":  now_ts(),
         })
     log.info(f"  Fetched {len(rows)} audiences")
@@ -554,16 +563,18 @@ def fetch_account_balance():
 
 def fetch_creative_sets():
     log.info("Fetching Creative Sets...")
-    items = structure_get_all("/api/open/v1/creativeSets", limit=50)
+    # Correct endpoint: /api/open/v1/creative_sets
+    items = structure_get_all("/api/open/v1/creative_sets", limit=50)
     rows  = []
     for cs in items:
-        creative_ids = cs.get("creative_ids") or cs.get("material_ids") or []
+        creatives = cs.get("creatives") or []
+        creative_ids = [c.get("creative_md5") for c in creatives if c.get("creative_md5")]
         rows.append({
-            "creative_set_id": str(cs.get("creative_set_id") or cs.get("id") or ""),
-            "name":            cs.get("name") or cs.get("creative_set_name"),
+            "creative_set_id": str(cs.get("creative_set_id") or ""),
+            "name":            cs.get("creative_set_name"),
             "offer_id":        str(cs.get("offer_id") or ""),
-            "status":          str(cs.get("status") or ""),
-            "creative_ids":    json.dumps(creative_ids) if isinstance(creative_ids, list) else str(creative_ids),
+            "status":          str(cs.get("combination_method") or ""),
+            "creative_ids":    json.dumps(creative_ids),
             "_ingested_at":    now_ts(),
         })
     log.info(f"  Fetched {len(rows)} creative sets")
@@ -573,17 +584,18 @@ def fetch_app_names():
     log.info("Fetching App Names...")
     rows = []
     try:
+        # App names come from the reporting API
         resp = requests.get(
-            f"{API_URL}/api/open/v1/appNames",
+            f"{API_URL}/api/v2/reports/app_names",
             headers=get_headers(), timeout=60
         )
         data = resp.json()
-        log.info(f"  App names response: code={data.get('code')} data={str(data)[:200]}")
+        log.info(f"  App names response: code={data.get('code')} sample={str(data)[:300]}")
         inner = data.get("data") or {}
-        apps  = inner.get("list") or inner if isinstance(inner, list) else []
+        apps  = inner.get("list") or (inner if isinstance(inner, list) else [])
         for a in apps:
             rows.append({
-                "package_name": a.get("package_name") or a.get("bundle_id"),
+                "package_name": a.get("package_name") or a.get("bundle_id") or a.get("app_id"),
                 "app_name":     a.get("app_name") or a.get("name"),
                 "platform":     a.get("platform") or a.get("os"),
                 "_ingested_at": now_ts(),
