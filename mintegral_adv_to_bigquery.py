@@ -278,9 +278,10 @@ def fetch_report_chunk(start_date, end_date, dimension_option):
     if not text:
         return []
 
-    rows = list(csv.DictReader(io.StringIO(text)))
+    # Mintegral returns TSV (tab-separated), not CSV
+    rows = list(csv.DictReader(io.StringIO(text), delimiter="\t"))
     if rows:
-        log.info(f"  Downloaded {len(rows)} rows | cols: {list(rows[0].keys())[:8]}")
+        log.info(f"  Downloaded {len(rows)} rows | cols: {list(rows[0].keys())}")
     return rows
 
 def fetch_reporting(dimension_option):
@@ -446,7 +447,7 @@ def fetch_campaigns():
             "platform":       c.get("platform"),
             "status":         c.get("status"),
             "promotion_type": c.get("promotion_type"),
-            "category":       c.get("category"),
+            "category":       json.dumps(c.get("category")) if isinstance(c.get("category"), list) else str(c.get("category") or ""),
             "preview_url":    c.get("preview_url"),
             "maintain_by":    c.get("maintain_by"),
             "_ingested_at":   now_ts(),
@@ -491,7 +492,7 @@ def fetch_offers():
 
 def fetch_creatives():
     log.info("Fetching Creatives...")
-    items = structure_get_all("/api/open/v1/material", limit=50)
+    items = structure_get_all("/api/open/v1/materials", limit=50)
     rows  = []
     for c in items:
         rows.append({
@@ -511,7 +512,7 @@ def fetch_creatives():
 
 def fetch_audiences():
     log.info("Fetching Audiences...")
-    items = structure_get_all("/api/open/v1/targetAudience", limit=50)
+    items = structure_get_all("/api/open/v1/targetAudiences", limit=50)
     rows  = []
     for a in items:
         rows.append({
@@ -537,11 +538,14 @@ def fetch_account_balance():
         log.info(f"  Balance response: {data}")
         if str(data.get("code")) in ("200", "0"):
             d = data.get("data") or {}
+            # balance is inside data.list[0]
+            lst = d.get("list") or []
+            item = lst[0] if lst else d
             rows.append({
                 "date":         str(datetime.utcnow().date()),
-                "balance":      safe_float(d.get("balance") or d.get("amount")),
-                "currency":     d.get("currency", "USD"),
-                "credit_limit": safe_float(d.get("credit_limit") or d.get("credit")),
+                "balance":      safe_float(item.get("balance") or item.get("amount")),
+                "currency":     item.get("currency", "USD"),
+                "credit_limit": safe_float(item.get("credit_limit") or item.get("credit")),
                 "_ingested_at": now_ts(),
             })
     except Exception as e:
@@ -550,7 +554,7 @@ def fetch_account_balance():
 
 def fetch_creative_sets():
     log.info("Fetching Creative Sets...")
-    items = structure_get_all("/api/open/v1/creativeSet", limit=50)
+    items = structure_get_all("/api/open/v1/creativeSets", limit=50)
     rows  = []
     for cs in items:
         creative_ids = cs.get("creative_ids") or cs.get("material_ids") or []
@@ -570,14 +574,13 @@ def fetch_app_names():
     rows = []
     try:
         resp = requests.get(
-            f"{API_URL}/api/v2/reports/app_names",
+            f"{API_URL}/api/open/v1/appNames",
             headers=get_headers(), timeout=60
         )
         data = resp.json()
-        log.info(f"  App names response code: {data.get('code')}")
-        apps = data.get("data") or []
-        if isinstance(apps, dict):
-            apps = apps.get("list") or []
+        log.info(f"  App names response: code={data.get('code')} data={str(data)[:200]}")
+        inner = data.get("data") or {}
+        apps  = inner.get("list") or inner if isinstance(inner, list) else []
         for a in apps:
             rows.append({
                 "package_name": a.get("package_name") or a.get("bundle_id"),
