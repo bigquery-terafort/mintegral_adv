@@ -584,22 +584,40 @@ def fetch_app_names():
     log.info("Fetching App Names...")
     rows = []
     try:
-        # App names come from the reporting API
-        resp = requests.get(
-            f"{API_URL}/api/v2/reports/app_names",
+        # Step 1: Get all unique package names from offers
+        offers_resp = requests.get(
+            f"{API_URL}/api/open/v1/offers",
+            params={"page": 1, "limit": 500},
             headers=get_headers(), timeout=60
-        )
-        data = resp.json()
-        log.info(f"  App names response: code={data.get('code')} sample={str(data)[:300]}")
-        inner = data.get("data") or {}
-        apps  = inner.get("list") or (inner if isinstance(inner, list) else [])
-        for a in apps:
-            rows.append({
-                "package_name": a.get("package_name") or a.get("bundle_id") or a.get("app_id"),
-                "app_name":     a.get("app_name") or a.get("name"),
-                "platform":     a.get("platform") or a.get("os"),
-                "_ingested_at": now_ts(),
-            })
+        ).json()
+        offers = (offers_resp.get("data") or {}).get("list") or []
+        packages = list(set(
+            o.get("package_name") for o in offers
+            if o.get("package_name")
+        ))
+        if not packages:
+            log.info("  No package names found in offers")
+            return rows
+        log.info(f"  Found {len(packages)} unique package names")
+
+        # Step 2: POST to app-name endpoint (max 50 at a time)
+        for i in range(0, len(packages), 50):
+            chunk = packages[i:i+50]
+            resp = requests.post(
+                f"{API_URL}/api/open/v1/target-apps/app-name",
+                json={"package_name": ",".join(chunk)},
+                headers=get_headers(), timeout=60
+            ).json()
+            if str(resp.get("code")) == "200":
+                for a in resp.get("data") or []:
+                    rows.append({
+                        "package_name": a.get("package_name"),
+                        "app_name":     a.get("app_name"),
+                        "platform":     None,
+                        "_ingested_at": now_ts(),
+                    })
+            else:
+                log.warning(f"  App names error: {resp}")
     except Exception as e:
         log.warning(f"  App names error: {e}")
     log.info(f"  Fetched {len(rows)} app names")
