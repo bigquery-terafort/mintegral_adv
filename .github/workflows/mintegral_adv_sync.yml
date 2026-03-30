@@ -1,0 +1,44 @@
+name: Mintegral Advertiser → BigQuery Sync
+
+on:
+  schedule:
+    - cron: "0 6 * * *"   # Daily at 6am UTC (after publisher sync at 5am)
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "Days of data to pull (default: 30)"
+        required: false
+        default: "30"
+
+jobs:
+  sync:
+    name: Sync Mintegral Advertiser Data to BigQuery
+    runs-on: ubuntu-latest
+    timeout-minutes: 120   # 2 hours — two-step API takes longer
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Mintegral Advertiser → BigQuery sync
+        env:
+          MINTEGRAL_ADV_API_KEY:    ${{ secrets.MINTEGRAL_ADV_API_KEY }}
+          MINTEGRAL_ADV_ACCESS_KEY: ${{ secrets.MINTEGRAL_ADV_ACCESS_KEY }}
+          GCP_PROJECT:              ${{ secrets.GCP_PROJECT }}
+          GCP_CREDENTIALS_JSON:     ${{ secrets.GCP_CREDENTIALS_JSON }}
+          BQ_DATASET:               mintegral_adv_data
+          LOOKBACK_DAYS:            ${{ github.event.inputs.lookback_days || '30' }}
+        run: python mintegral_adv_to_bigquery.py
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "❌ Mintegral Advertiser sync FAILED. Check logs above."
