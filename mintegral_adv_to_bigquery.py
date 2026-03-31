@@ -584,21 +584,32 @@ def fetch_app_names():
     log.info("Fetching App Names...")
     rows = []
     try:
-        # Step 1: Get all unique package names from offers
-        offers_resp = requests.get(
-            f"{API_URL}/api/open/v1/offers",
-            params={"page": 1, "limit": 500},
-            headers=get_headers(), timeout=60
-        ).json()
-        offers = (offers_resp.get("data") or {}).get("list") or []
+        # Get ALL package names from all campaigns (paginated)
+        all_campaigns = []
+        page = 1
+        while True:
+            camp_resp = requests.get(
+                f"{API_URL}/api/open/v1/campaign",
+                params={"page": page, "limit": 50},
+                headers=get_headers(), timeout=60
+            ).json()
+            camp_list = (camp_resp.get("data") or {}).get("list") or []
+            if not camp_list:
+                break
+            all_campaigns.extend(camp_list)
+            total = (camp_resp.get("data") or {}).get("total", 0)
+            if len(all_campaigns) >= total:
+                break
+            page += 1
+
         packages = list(set(
-            o.get("package_name") for o in offers
-            if o.get("package_name")
+            c.get("package_name") for c in all_campaigns
+            if c.get("package_name")
         ))
+        log.info(f"  Found {len(packages)} unique package names from {len(all_campaigns)} campaigns")
         if not packages:
-            log.info("  No package names found in offers")
+            log.info("  No package names found in campaigns")
             return rows
-        log.info(f"  Found {len(packages)} unique package names")
 
         # Step 2: POST to app-name endpoint (max 50 at a time)
         for i in range(0, len(packages), 50):
