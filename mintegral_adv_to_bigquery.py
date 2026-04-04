@@ -181,29 +181,12 @@ SCHEMAS = {
         bigquery.SchemaField("platform",        "STRING"),
         bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
     ],
-    "adv_by_os": [
-        bigquery.SchemaField("date",            "DATE"),
-        bigquery.SchemaField("os",              "STRING"),
-        bigquery.SchemaField("campaign_id",     "STRING"),
-        bigquery.SchemaField("campaign_package","STRING"),
-        *kpi(),
-        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
-    ],
-    "adv_by_network": [
-        bigquery.SchemaField("date",            "DATE"),
-        bigquery.SchemaField("network",         "STRING"),
-        bigquery.SchemaField("campaign_id",     "STRING"),
-        bigquery.SchemaField("campaign_package","STRING"),
-        *kpi(),
-        bigquery.SchemaField("_ingested_at",    "TIMESTAMP"),
-    ],
 }
 
 # Reporting tables — date-based delete-before-insert
 REPORTING_TABLES = {
     "adv_performance_daily", "adv_by_campaign", "adv_by_offer",
     "adv_by_location", "adv_by_creative", "adv_by_adtype", "adv_by_package",
-    "adv_by_os", "adv_by_network",
 }
 
 # Structure tables — full truncate on every run (current state)
@@ -435,34 +418,6 @@ def fetch_adv_by_package():
             "package_name": gf(r, "Package Name", "package_name"),
             "sub_id":       gf(r, "Sub Id", "sub_id"),
             "campaign_id":  str(gf(r, "Campaign Id", "campaign_id") or ""),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
-
-def fetch_adv_by_os():
-    log.info("Fetching by OS...")
-    rows = []
-    for r in fetch_reporting("OS,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "os":               gf(r, "Os", "OS", "os"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
-
-def fetch_adv_by_network():
-    log.info("Fetching by Network...")
-    rows = []
-    for r in fetch_reporting("Network,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "network":          gf(r, "Network", "network"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
             **build_kpi(r),
             "_ingested_at": now_ts(),
         })
@@ -766,8 +721,6 @@ def main():
         "adv_by_creative":       fetch_adv_by_creative,
         "adv_by_adtype":         fetch_adv_by_adtype,
         "adv_by_package":        fetch_adv_by_package,
-        "adv_by_os":             fetch_adv_by_os,
-        "adv_by_network":        fetch_adv_by_network,
     }
     results = {}
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -794,7 +747,7 @@ def main():
     load_to_bq(bq, "creative_sets",   fetch_creative_sets())
     load_to_bq(bq, "app_names",       fetch_app_names())
 
-    log.info("✅ Mintegral Advertiser sync v2 complete! 16 tables loaded.")
+    log.info("✅ Mintegral Advertiser sync v2 complete! 14 tables loaded.")
 
 if __name__ == "__main__":
     main()
