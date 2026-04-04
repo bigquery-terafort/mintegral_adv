@@ -272,9 +272,18 @@ def fetch_report_chunk(start_date, end_date, dimension_option):
     log.info(f"  Generating: [{dimension_option or 'daily'}] {start_date}→{end_date}")
 
     # Poll until ready (max 5 minutes)
-    for _ in range(30):
-        resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=60)
-        data = resp.json()
+    for attempt in range(30):
+        try:
+            resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=60)
+            if not resp.text.strip():
+                log.warning(f"  Empty response on poll attempt {attempt+1} — retrying in 10s")
+                time.sleep(10)
+                continue
+            data = resp.json()
+        except (ValueError, Exception) as e:
+            log.warning(f"  Poll parse error attempt {attempt+1}: {e} — retrying in 10s")
+            time.sleep(10)
+            continue
         code = data.get("code")
         if code == 200:
             log.info(f"  Data ready!")
@@ -723,7 +732,7 @@ def main():
         "adv_by_package":        fetch_adv_by_package,
     }
     results = {}
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:  # Reduced to avoid Mintegral rate limiting
         futures = {executor.submit(fn): name for name, fn in report_tasks.items()}
         for future in as_completed(futures):
             name = futures[future]
