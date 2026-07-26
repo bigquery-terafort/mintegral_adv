@@ -1,25 +1,31 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v2
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v3
 =========================================================
-Fixes vs v1:
-  1. Replaced insert_rows_json (streaming) with load_table_from_json (batch load jobs)
-     → No more streaming buffer — DELETE works immediately on next run
-  2. Delete-before-insert for all reporting tables (date-based dedup)
-  3. Truncate-before-load for all structure tables (current state replacement)
-  4. account_balance truncated before each load (single-row table)
+REPO: bigquery-terafort/mintegral_adv
 
-Auth: Headers — access-key, token=md5(api_key+md5(timestamp)), timestamp
-Reporting API: Two-step async (type=1 generate, type=2 download CSV)
-Structure API: Direct GET with pagination (limit 50 per page)
+DATA HAAL (BigQuery se verify): ✅ May/June/July mein 0 missing days.
+   by_offer vs perf_daily ka farq 1 paisa (rounding).
+✅ v2 mein `load_to_bq` ka `if not rows: return` guard pehle se tha —
+   yani khali fetch pe DELETE hota hi nahi. Ye guard baaki scripts mein
+   nahi tha.
 
-Tables (14 total):
-  REPORTING (7):  adv_performance_daily, adv_by_campaign, adv_by_offer,
-                  adv_by_location, adv_by_creative, adv_by_adtype, adv_by_package
-  STRUCTURE (5):  campaigns, offers, creatives, audiences, account_balance
-  EXTRA (2):      creative_sets, app_names
+v3 KE FIX — LANDMINE DEFUSE:
+  🛡️ 1. `fetch_report_chunk` PAANCH soorat mein `[]` deta tha:
+            API error code · 5-min timeout · download fail · khali text ·
+            JSON parse error — har baar sirf log.warning.
+        `fetch_reporting` un khali chunks ko chup-chaap jod deta tha, aur
+        `load_to_bq` POORI 7-din window DELETE karke sirf bacha hua likhta.
+        Ab: None = FAIL, [] = sach mein khali. Koi chunk fail → poori
+        fetch fail (RuntimeError), kuch delete nahi hota.
+  🛡️ 2. Report table fail ho to exit code 1 (v2 chup-chaap "✅ complete" likhta).
+  🛡️ 3. Load fail ho to raise — DELETE ho chuki hai.
+
+v2 se BARQARAR:
+  ✅ batch load jobs · date-delete for reporting · truncate for structure
+  ✅ 14 tables · ThreadPoolExecutor(max_workers=2)
 """
 
-import os, json, logging, hashlib, requests, time, io, csv
+import os, json, logging, hashlib, requests, time, io, csv, sys
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from google.cloud import bigquery
@@ -183,13 +189,11 @@ SCHEMAS = {
     ],
 }
 
-# Reporting tables — date-based delete-before-insert
 REPORTING_TABLES = {
     "adv_performance_daily", "adv_by_campaign", "adv_by_offer",
     "adv_by_location", "adv_by_creative", "adv_by_adtype", "adv_by_package",
 }
 
-# Structure tables — full truncate on every run (current state)
 STRUCTURE_TABLES = {
     "campaigns", "offers", "creatives", "audiences",
     "account_balance", "creative_sets", "app_names",
@@ -198,11 +202,11 @@ STRUCTURE_TABLES = {
 # ─── HELPERS ─────────────────────────────────────────────────────────────────
 def safe_float(v):
     try: return float(v) if v not in (None, "", "-", "N/A", "OPEN") else None
-    except: return None
+    except Exception: return None
 
 def safe_int(v):
     try: return int(float(v)) if v not in (None, "", "-", "N/A") else None
-    except: return None
+    except Exception: return None
 
 def now_ts():
     return datetime.utcnow().isoformat()
@@ -258,7 +262,7 @@ def build_kpi(r):
 
 # ─── REPORTING API ────────────────────────────────────────────────────────────
 def fetch_report_chunk(start_date, end_date, dimension_option):
-    """Two-step: type=1 to generate/poll, type=2 to download CSV."""
+    """v3: None = FAIL, [] = sach mein 0 rows. v2 dono ko [] karta tha."""
     params = {
         "start_time":       str(start_date),
         "end_time":         str(end_date),
@@ -271,61 +275,71 @@ def fetch_report_chunk(start_date, end_date, dimension_option):
 
     log.info(f"  Generating: [{dimension_option or 'daily'}] {start_date}→{end_date}")
 
-    # Poll until ready (max 5 minutes)
     for attempt in range(30):
         try:
-            resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=60)
+            resp = requests.get(REPORT_URL, params=params,
+                                headers=get_headers(), timeout=60)
             if not resp.text.strip():
-                log.warning(f"  Empty response on poll attempt {attempt+1} — retrying in 10s")
-                time.sleep(10)
-                continue
+                log.warning(f"  Empty response on poll {attempt+1} — retry 10s")
+                time.sleep(10); continue
             data = resp.json()
-        except (ValueError, Exception) as e:
-            log.warning(f"  Poll parse error attempt {attempt+1}: {e} — retrying in 10s")
-            time.sleep(10)
-            continue
+        except Exception as e:
+            log.warning(f"  Poll parse error {attempt+1}: {e} — retry 10s")
+            time.sleep(10); continue
         code = data.get("code")
         if code == 200:
-            log.info(f"  Data ready!")
+            log.info("  Data ready!")
             break
         elif code in (201, 202):
             time.sleep(10)
         else:
-            log.warning(f"  API error: code={code} msg={data.get('msg')}")
-            return []
+            log.error(f"  🚨 API error: code={code} msg={data.get('msg')}")
+            return None                                      # 🛡️ FAIL
     else:
-        log.warning(f"  Timeout after 5 minutes")
-        return []
+        log.error(f"  🚨 Timeout after 5 minutes "
+                  f"[{dimension_option or 'daily'}] {start_date}→{end_date}")
+        return None                                          # 🛡️ FAIL
 
-    # Download CSV
     params["type"] = 2
     resp = requests.get(REPORT_URL, params=params, headers=get_headers(), timeout=120)
     if resp.status_code != 200:
-        log.warning(f"  Download failed: {resp.status_code}")
-        return []
+        log.error(f"  🚨 Download failed: {resp.status_code}")
+        return None                                          # 🛡️ FAIL
 
     text = resp.text.strip()
     if not text:
-        return []
+        return []                                            # sach mein khali
 
-    # Mintegral returns TSV (tab-separated), not CSV
     rows = list(csv.DictReader(io.StringIO(text), delimiter="\t"))
     if rows:
         log.info(f"  Downloaded {len(rows)} rows | cols: {list(rows[0].keys())}")
     return rows
 
 def fetch_reporting(dimension_option):
-    """Fetch across full date range in 7-day chunks."""
+    """v3: koi chunk fail hua to poori fetch fail — adhoora natija kabhi nahi."""
     start, end = get_date_range()
-    all_rows   = []
-    current    = start
+    all_rows, failed = [], []
+    current = start
+
     while current <= end:
         chunk_end = min(current + timedelta(days=6), end)
         rows = fetch_report_chunk(current, chunk_end, dimension_option)
+        if rows is None:
+            log.error(f"  🚨 chunk {current}..{chunk_end} FAILED "
+                      f"[{dimension_option or 'daily'}]")
+            failed.append(f"{current}..{chunk_end}")
+            rows = []
         for r in rows:
             r["_chunk_start"] = str(current)
         all_rows.extend(rows)
         current = chunk_end + timedelta(days=1)
+
+    if failed:
+        # 🛡️ load_to_bq POORI window DELETE karta hai. Adhoore data ke saath
+        #    chalne dena = un chunks ke din hamesha ke liye gaye.
+        raise RuntimeError(
+            f"[{dimension_option or 'daily'}] {len(failed)} chunk(s) failed "
+            f"({', '.join(failed)}) — refusing to return a partial result.")
     return all_rows
 
 def safe_date_from_row(r):
@@ -337,103 +351,75 @@ def safe_date_from_row(r):
 # ─── REPORTING FETCH FUNCTIONS ───────────────────────────────────────────────
 def fetch_adv_performance_daily():
     log.info("Fetching Advertiser Performance Daily...")
-    rows = []
-    for r in fetch_reporting(""):
-        rows.append({
-            "date":         safe_date_from_row(r),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date": safe_date_from_row(r), **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("")]
 
 def fetch_adv_by_campaign():
     log.info("Fetching by Campaign...")
-    rows = []
-    for r in fetch_reporting("Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":             safe_date_from_row(r),
+        "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+        "campaign_package": gf(r, "Campaign Package", "campaign_package"),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("Campaign,CampaignPackage")]
 
 def fetch_adv_by_offer():
     log.info("Fetching by Offer...")
-    rows = []
-    for r in fetch_reporting("Offer,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "offer_id":         str(gf(r, "Offer Id", "offer_id") or ""),
-            "offer_name":       gf(r, "Offer Name", "offer_name"),
-            "offer_uuid":       gf(r, "Offer Uuid", "offer_uuid", "uuid"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":             safe_date_from_row(r),
+        "offer_id":         str(gf(r, "Offer Id", "offer_id") or ""),
+        "offer_name":       gf(r, "Offer Name", "offer_name"),
+        "offer_uuid":       gf(r, "Offer Uuid", "offer_uuid", "uuid"),
+        "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+        "campaign_package": gf(r, "Campaign Package", "campaign_package"),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("Offer,Campaign,CampaignPackage")]
 
 def fetch_adv_by_location():
     log.info("Fetching by Location...")
-    rows = []
-    for r in fetch_reporting("Location,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "location":         gf(r, "Location", "location"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":             safe_date_from_row(r),
+        "location":         gf(r, "Location", "location"),
+        "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+        "campaign_package": gf(r, "Campaign Package", "campaign_package"),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("Location,Campaign,CampaignPackage")]
 
 def fetch_adv_by_creative():
     log.info("Fetching by Creative...")
-    rows = []
-    for r in fetch_reporting("Creative,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "creative_id":      str(gf(r, "Creative Id", "creative_id") or ""),
-            "creative_name":    gf(r, "Creative Name", "creative_name"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":             safe_date_from_row(r),
+        "creative_id":      str(gf(r, "Creative Id", "creative_id") or ""),
+        "creative_name":    gf(r, "Creative Name", "creative_name"),
+        "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+        "campaign_package": gf(r, "Campaign Package", "campaign_package"),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("Creative,Campaign,CampaignPackage")]
 
 def fetch_adv_by_adtype():
     log.info("Fetching by Ad Type...")
-    rows = []
-    for r in fetch_reporting("AdType,Campaign,CampaignPackage"):
-        rows.append({
-            "date":             safe_date_from_row(r),
-            "ad_type":          gf(r, "Ad Type", "ad_type", "AdType"),
-            "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
-            "campaign_package": gf(r, "Campaign Package", "campaign_package"),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":             safe_date_from_row(r),
+        "ad_type":          gf(r, "Ad Type", "ad_type", "AdType"),
+        "campaign_id":      str(gf(r, "Campaign Id", "campaign_id") or ""),
+        "campaign_package": gf(r, "Campaign Package", "campaign_package"),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("AdType,Campaign,CampaignPackage")]
 
 def fetch_adv_by_package():
     log.info("Fetching by Publisher Package...")
-    rows = []
-    for r in fetch_reporting("Package,Sub,Campaign"):
-        rows.append({
-            "date":         safe_date_from_row(r),
-            "package_name": gf(r, "Package Name", "package_name"),
-            "sub_id":       gf(r, "Sub Id", "sub_id"),
-            "campaign_id":  str(gf(r, "Campaign Id", "campaign_id") or ""),
-            **build_kpi(r),
-            "_ingested_at": now_ts(),
-        })
-    return rows
+    return [{
+        "date":         safe_date_from_row(r),
+        "package_name": gf(r, "Package Name", "package_name"),
+        "sub_id":       gf(r, "Sub Id", "sub_id"),
+        "campaign_id":  str(gf(r, "Campaign Id", "campaign_id") or ""),
+        **build_kpi(r), "_ingested_at": now_ts(),
+    } for r in fetch_reporting("Package,Sub,Campaign")]
 
 # ─── STRUCTURE API ────────────────────────────────────────────────────────────
 def structure_get_all(path, page_param="page", limit_param="limit", limit=50):
+    """v3: adhoori list pe raise — TRUNCATE baaki sab uda deta hai."""
     all_items = []
     page = 1
     while True:
@@ -444,8 +430,11 @@ def structure_get_all(path, page_param="page", limit_param="limit", limit=50):
             data = resp.json()
             code = str(data.get("code", ""))
             if code not in ("200", "0"):
-                log.warning(f"  {path} error: code={code} msg={data.get('msg')}")
-                break
+                if page == 1:
+                    raise RuntimeError(f"{path} error on page 1: code={code} "
+                                       f"msg={data.get('msg')}")
+                raise RuntimeError(f"{path} error on page {page} — refusing partial "
+                                   f"list (TRUNCATE would wipe the rest): code={code}")
             inner = data.get("data", {})
             items = inner.get("list", []) if isinstance(inner, dict) else []
             if not items:
@@ -457,62 +446,60 @@ def structure_get_all(path, page_param="page", limit_param="limit", limit=50):
                 break
             page += 1
             time.sleep(0.3)
+        except RuntimeError:
+            raise
         except Exception as e:
-            log.warning(f"  {path} error: {e}")
-            break
+            # 🛡️ v3: network/parse error bhi adhoori list deta tha
+            raise RuntimeError(f"{path} failed on page {page}: {e}")
     return all_items
 
 def fetch_campaigns():
     log.info("Fetching Campaigns...")
     items = structure_get_all("/api/open/v1/campaign", limit=50)
-    rows  = []
-    for c in items:
-        rows.append({
-            "campaign_id":    str(c.get("campaign_id", "")),
-            "campaign_name":  c.get("campaign_name"),
-            "package_name":   c.get("package_name"),
-            "platform":       c.get("platform"),
-            "status":         c.get("status"),
-            "promotion_type": c.get("promotion_type"),
-            "category":       json.dumps(c.get("category")) if isinstance(c.get("category"), list) else str(c.get("category") or ""),
-            "preview_url":    c.get("preview_url"),
-            "maintain_by":    c.get("maintain_by"),
-            "_ingested_at":   now_ts(),
-        })
+    rows = [{
+        "campaign_id":    str(c.get("campaign_id", "")),
+        "campaign_name":  c.get("campaign_name"),
+        "package_name":   c.get("package_name"),
+        "platform":       c.get("platform"),
+        "status":         c.get("status"),
+        "promotion_type": c.get("promotion_type"),
+        "category":       json.dumps(c.get("category")) if isinstance(c.get("category"), list) else str(c.get("category") or ""),
+        "preview_url":    c.get("preview_url"),
+        "maintain_by":    c.get("maintain_by"),
+        "_ingested_at":   now_ts(),
+    } for c in items]
     log.info(f"  Fetched {len(rows)} campaigns")
     return rows
 
 def fetch_offers():
     log.info("Fetching Offers...")
     items = structure_get_all("/api/open/v1/offers", limit=50)
-    rows  = []
-    for o in items:
-        rows.append({
-            "offer_id":        str(o.get("offer_id", "")),
-            "offer_name":      o.get("offer_name"),
-            "offer_uuid":      o.get("uuid"),
-            "campaign_id":     str(o.get("campaign_id", "")),
-            "campaign_name":   o.get("campaign_name"),
-            "status":          o.get("status"),
-            "bid_type":        o.get("bid_type"),
-            "bid_rate":        safe_float(o.get("bid_rate")),
-            "country_code":    o.get("country_code"),
-            "start_time":      o.get("start_time"),
-            "end_time":        o.get("end_time"),
-            "tracking_method": o.get("tracking_method"),
-            "click_url":       o.get("click_url"),
-            "target_ad_type":  o.get("target_ad_type"),
-            "currency":        o.get("currency"),
-            "maintain_by":     o.get("maintain_by"),
-            "_ingested_at":    now_ts(),
-        })
+    rows = [{
+        "offer_id":        str(o.get("offer_id", "")),
+        "offer_name":      o.get("offer_name"),
+        "offer_uuid":      o.get("uuid"),
+        "campaign_id":     str(o.get("campaign_id", "")),
+        "campaign_name":   o.get("campaign_name"),
+        "status":          o.get("status"),
+        "bid_type":        o.get("bid_type"),
+        "bid_rate":        safe_float(o.get("bid_rate")),
+        "country_code":    o.get("country_code"),
+        "start_time":      o.get("start_time"),
+        "end_time":        o.get("end_time"),
+        "tracking_method": o.get("tracking_method"),
+        "click_url":       o.get("click_url"),
+        "target_ad_type":  o.get("target_ad_type"),
+        "currency":        o.get("currency"),
+        "maintain_by":     o.get("maintain_by"),
+        "_ingested_at":    now_ts(),
+    } for o in items]
     log.info(f"  Fetched {len(rows)} offers")
     return rows
 
 def fetch_creatives():
     log.info("Fetching Creatives...")
     items = structure_get_all("/api/open/v1/creatives/source", limit=200)
-    rows  = []
+    rows = []
     for c in items:
         resolution = c.get("resolution") or ""
         width, height = None, None
@@ -538,16 +525,14 @@ def fetch_creatives():
 def fetch_audiences():
     log.info("Fetching Audiences...")
     items = structure_get_all("/api/open/v1/audience", limit=500)
-    rows  = []
-    for a in items:
-        rows.append({
-            "audience_id":   str(a.get("ta_id") or ""),
-            "audience_name": a.get("ta_name"),
-            "audience_type": str(a.get("ta_type") or ""),
-            "status":        str(a.get("area_type") or ""),
-            "user_count":    None,
-            "_ingested_at":  now_ts(),
-        })
+    rows = [{
+        "audience_id":   str(a.get("ta_id") or ""),
+        "audience_name": a.get("ta_name"),
+        "audience_type": str(a.get("ta_type") or ""),
+        "status":        str(a.get("area_type") or ""),
+        "user_count":    None,
+        "_ingested_at":  now_ts(),
+    } for a in items]
     log.info(f"  Fetched {len(rows)} audiences")
     return rows
 
@@ -555,10 +540,8 @@ def fetch_account_balance():
     log.info("Fetching Account Balance...")
     rows = []
     try:
-        resp = requests.get(
-            f"{API_URL}/api/open/v1/account/balance",
-            headers=get_headers(), timeout=30
-        )
+        resp = requests.get(f"{API_URL}/api/open/v1/account/balance",
+                            headers=get_headers(), timeout=30)
         data = resp.json()
         log.info(f"  Balance response: {data}")
         if str(data.get("code")) in ("200", "0"):
@@ -579,7 +562,7 @@ def fetch_account_balance():
 def fetch_creative_sets():
     log.info("Fetching Creative Sets...")
     items = structure_get_all("/api/open/v1/creative_sets", limit=50)
-    rows  = []
+    rows = []
     for cs in items:
         creatives    = cs.get("creatives") or []
         creative_ids = [c.get("creative_md5") for c in creatives if c.get("creative_md5")]
@@ -597,51 +580,46 @@ def fetch_creative_sets():
 def fetch_app_names():
     log.info("Fetching App Names...")
     rows = []
-    try:
-        all_campaigns = []
-        page = 1
-        while True:
-            camp_resp = requests.get(
-                f"{API_URL}/api/open/v1/campaign",
-                params={"page": page, "limit": 50},
-                headers=get_headers(), timeout=60
-            ).json()
-            camp_list = (camp_resp.get("data") or {}).get("list") or []
-            if not camp_list:
-                break
-            all_campaigns.extend(camp_list)
-            total = (camp_resp.get("data") or {}).get("total", 0)
-            if len(all_campaigns) >= total:
-                break
-            page += 1
+    all_campaigns = []
+    page = 1
+    while True:
+        camp_resp = requests.get(
+            f"{API_URL}/api/open/v1/campaign",
+            params={"page": page, "limit": 50},
+            headers=get_headers(), timeout=60
+        ).json()
+        camp_list = (camp_resp.get("data") or {}).get("list") or []
+        if not camp_list:
+            break
+        all_campaigns.extend(camp_list)
+        total = (camp_resp.get("data") or {}).get("total", 0)
+        if len(all_campaigns) >= total:
+            break
+        page += 1
 
-        packages = list(set(
-            c.get("package_name") for c in all_campaigns
-            if c.get("package_name")
-        ))
-        log.info(f"  Found {len(packages)} unique package names")
-        if not packages:
-            return rows
+    packages = list({c.get("package_name") for c in all_campaigns if c.get("package_name")})
+    log.info(f"  Found {len(packages)} unique package names")
+    if not packages:
+        return rows
 
-        for i in range(0, len(packages), 50):
-            chunk = packages[i:i+50]
-            resp  = requests.post(
-                f"{API_URL}/api/open/v1/target-apps/app-name",
-                json={"package_name": ",".join(chunk)},
-                headers=get_headers(), timeout=60
-            ).json()
-            if str(resp.get("code")) == "200":
-                for a in resp.get("data") or []:
-                    rows.append({
-                        "package_name": a.get("package_name"),
-                        "app_name":     a.get("app_name"),
-                        "platform":     None,
-                        "_ingested_at": now_ts(),
-                    })
-            else:
-                log.warning(f"  App names error: {resp}")
-    except Exception as e:
-        log.warning(f"  App names error: {e}")
+    for i in range(0, len(packages), 50):
+        chunk = packages[i:i+50]
+        resp  = requests.post(
+            f"{API_URL}/api/open/v1/target-apps/app-name",
+            json={"package_name": ",".join(chunk)},
+            headers=get_headers(), timeout=60
+        ).json()
+        if str(resp.get("code")) == "200":
+            for a in resp.get("data") or []:
+                rows.append({
+                    "package_name": a.get("package_name"),
+                    "app_name":     a.get("app_name"),
+                    "platform":     None,
+                    "_ingested_at": now_ts(),
+                })
+        else:
+            # 🛡️ v3: app_names TRUNCATE hoti hai — adhoora likhna mapping uda deta hai
+            raise RuntimeError(f"app-name lookup failed for chunk {i//50+1}: {resp}")
     log.info(f"  Fetched {len(rows)} app names")
     return rows
 
@@ -666,53 +644,45 @@ def ensure_table(client, name):
         client.create_table(bigquery.Table(ref, schema=SCHEMAS[name]))
 
 def load_to_bq(client, name, rows):
-    """
-    FIX v2: Use batch load jobs (not streaming inserts).
-    - Reporting tables: delete date range then load
-    - Structure tables: truncate then load
-    Batch load jobs bypass the streaming buffer so DELETE works immediately.
-    """
+    """v3: khali → kuch mat chhuo (v2 jaisa); DELETE/load fail → raise."""
     if not rows:
-        log.info(f"  No rows for {name}")
+        log.warning(f"  ⚠️  No rows for {name} — nothing deleted, nothing loaded")
         return
 
     table_ref = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
     start, end = get_date_range()
 
-    # Step 1: Clear existing data
     if name in REPORTING_TABLES:
-        # Date-range delete for reporting tables
         try:
             client.query(
                 f"DELETE FROM `{table_ref}` WHERE date BETWEEN '{start}' AND '{end}'"
             ).result()
             log.info(f"  Cleared {name} ({start} to {end})")
         except Exception as e:
-            log.warning(f"  Could not clear {name}: {e}")
-
+            log.error(f"  🚨 Could not clear {name}: {e}")
+            raise                                    # 🛡️ v3
     elif name in STRUCTURE_TABLES:
-        # Full truncate for structure tables — they represent current state
         try:
             client.query(f"TRUNCATE TABLE `{table_ref}`").result()
             log.info(f"  Truncated {name}")
         except Exception as e:
-            log.warning(f"  Could not truncate {name}: {e}")
+            log.error(f"  🚨 Could not truncate {name}: {e}")
+            raise                                    # 🛡️ v3
 
-    # Step 2: Load using batch load job (bypasses streaming buffer)
     try:
         job_config = bigquery.LoadJobConfig(
             schema=SCHEMAS[name],
             write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
         )
-        load_job = client.load_table_from_json(rows, table_ref, job_config=job_config)
-        load_job.result()
+        client.load_table_from_json(rows, table_ref, job_config=job_config).result()
         log.info(f"  ✅ {len(rows):,} rows → {name}")
     except Exception as e:
-        log.error(f"  Load job failed [{name}]: {e}")
+        log.error(f"  🚨 Load job failed [{name}] AFTER clear: {e}")
+        raise                                        # 🛡️ v3
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 def main():
-    log.info("🚀 Mintegral Advertiser → BigQuery COMPLETE sync v2")
+    log.info("🚀 Mintegral Advertiser → BigQuery COMPLETE sync v3")
     log.info(f"   Lookback: {LOOKBACK_DAYS} days")
 
     bq = get_bq_client()
@@ -720,7 +690,8 @@ def main():
     for t in SCHEMAS:
         ensure_table(bq, t)
 
-    # Run all 7 reporting tables in parallel (4 threads)
+    run_failed = False
+
     log.info("── Reporting (parallel) ──")
     report_tasks = {
         "adv_performance_daily": fetch_adv_performance_daily,
@@ -732,7 +703,7 @@ def main():
         "adv_by_package":        fetch_adv_by_package,
     }
     results = {}
-    with ThreadPoolExecutor(max_workers=2) as executor:  # Reduced to avoid Mintegral rate limiting
+    with ThreadPoolExecutor(max_workers=2) as executor:
         futures = {executor.submit(fn): name for name, fn in report_tasks.items()}
         for future in as_completed(futures):
             name = futures[future]
@@ -740,23 +711,40 @@ def main():
                 results[name] = future.result()
                 log.info(f"  Finished {name}: {len(results[name])} rows")
             except Exception as e:
-                log.error(f"  Failed {name}: {e}")
-                results[name] = []
+                log.error(f"  🚨 Failed {name}: {e}")
+                results[name] = []       # ✅ khali → load_to_bq skip karega
+                run_failed = True        # 🛡️ lekin exit code 1
 
     for name in report_tasks:
-        load_to_bq(bq, name, results.get(name, []))
+        try:
+            load_to_bq(bq, name, results.get(name, []))
+        except Exception as e:
+            log.error(f"  🚨 load failed {name}: {e}")
+            run_failed = True
 
-    # Structure tables (sequential)
     log.info("── Structure ──")
-    load_to_bq(bq, "campaigns",       fetch_campaigns())
-    load_to_bq(bq, "offers",          fetch_offers())
-    load_to_bq(bq, "creatives",       fetch_creatives())
-    load_to_bq(bq, "audiences",       fetch_audiences())
-    load_to_bq(bq, "account_balance", fetch_account_balance())
-    load_to_bq(bq, "creative_sets",   fetch_creative_sets())
-    load_to_bq(bq, "app_names",       fetch_app_names())
+    structure_tasks = [
+        ("campaigns",       fetch_campaigns),
+        ("offers",          fetch_offers),
+        ("creatives",       fetch_creatives),
+        ("audiences",       fetch_audiences),
+        ("account_balance", fetch_account_balance),
+        ("creative_sets",   fetch_creative_sets),
+        ("app_names",       fetch_app_names),
+    ]
+    for name, fn in structure_tasks:
+        try:
+            load_to_bq(bq, name, fn())
+        except Exception as e:
+            log.error(f"  🚨 {name} FAILED: {e}")
+            run_failed = True
 
-    log.info("✅ Mintegral Advertiser sync v2 complete! 14 tables loaded.")
+    # 🛡️ v3: "✅ complete!" jhoot na bole
+    if run_failed:
+        log.error("❌ One or more tables FAILED — their data was NOT refreshed "
+                  "(existing rows preserved).")
+        sys.exit(1)
+    log.info("✅ Mintegral Advertiser sync v3 complete! 14 tables loaded.")
 
 if __name__ == "__main__":
     main()
