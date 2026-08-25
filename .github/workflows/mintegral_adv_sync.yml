@@ -1,3 +1,26 @@
+# =============================================================================
+#  Mintegral Advertiser → BigQuery Sync
+#  path: .github/workflows/mintegral_adv_sync.yml
+# =============================================================================
+#  v2 CHANGES (2026-08-25) — 42-minute cancel ke baad:
+#
+#  🛡️ 1. CONCURRENCY GUARD (naya)
+#        Pehle koi guard nahi tha — do run ek saath chal sakti thin.
+#        Dono ek hi table par DELETE + INSERT karti → race condition
+#        → data adhoora ya duplicate.
+#        `cancel-in-progress: false` ahem hai: nayi run PURANI ka intezar
+#        karegi, us ko MAAREGI nahi (marne se hi 25-Aug wala hadsa hua tha).
+#
+#  🛡️ 2. KEEPALIVE (naya)
+#        GitHub 60 din tak koi commit na ho to scheduled workflow
+#        CHUP-CHAAP band kar deta hai. AdMob-4 aur FX loader isi tarah
+#        mar chuke hain. Ab har ~45 din baad khaali commit ho jayega.
+#
+#  ℹ️ timeout-minutes: 120 pehle se theek tha — 25-Aug ki run 42 minute
+#     par ruki thi, yani INSAAN ne cancel ki thi, timeout nahi hua tha.
+#     (Us se adv_by_package ki 229 din ki data gum ho gayi thi —
+#      ab Python mein atomic swap hai, dobara aisa nahi hoga.)
+# =============================================================================
 name: Mintegral Advertiser → BigQuery Sync
 
 on:
@@ -6,9 +29,17 @@ on:
   workflow_dispatch:
     inputs:
       lookback_days:
-        description: "Days of data to pull (default: 30)"
+        description: "Days of data to pull (default: 30). ⚠️ 90 se zyada par adv_by_package millions rows deta hai — tukron mein karein."
         required: false
         default: "30"
+
+permissions:
+  contents: write         # keepalive ke liye
+
+# 🛡️ v2: do run kabhi ek saath nahi. Nayi run intezar karegi.
+concurrency:
+  group: mintegral-adv-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -19,6 +50,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # keepalive ko git history chahiye
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,3 +75,26 @@ jobs:
       - name: Notify on failure
         if: failure()
         run: echo "❌ Mintegral Advertiser sync FAILED. Check logs above."
+
+      # ═══════════════════════════════════════════════════════════════════
+      #  🛡️ v2 KEEPALIVE — GitHub ka 60-din wala auto-disable rokta hai
+      #  Jaan boojh kar 3rd-party action NAHI — plain git, zero supply chain.
+      # ═══════════════════════════════════════════════════════════════════
+      - name: Keepalive (sirf agar 45 din se koi commit nahi)
+        if: ${{ github.event_name == 'schedule' && always() }}
+        run: |
+          set -euo pipefail
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          DAYS=$(( (NOW - LAST) / 86400 ))
+          echo "aakhri commit ko $DAYS din huye"
+          if [ "$DAYS" -lt 45 ]; then
+            echo "✅ 45 din se kam — zaroorat nahi"; exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
+          git add .keepalive
+          git commit -m "chore(keepalive): workflow zinda [skip ci]"
+          git push
+          echo "✅ keepalive commit ho gaya"
