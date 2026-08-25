@@ -1,42 +1,28 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v4.2
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v3
 =========================================================
 REPO: bigquery-terafort/mintegral_adv
 
-DATA HAAL (BigQuery se verify, 2026-08-25):
-   adv_by_package · adv_performance_daily · adv_by_creative · adv_by_location
-       → pichle 45 din mein 0 gum din  ✅
-   adv_by_adtype
-       → 45 mein se 1 din gum (2026-08-24)  🟡  ← v4 isi ke liye hai
+DATA HAAL (BigQuery se verify): ✅ May/June/July mein 0 missing days.
+   by_offer vs perf_daily ka farq 1 paisa (rounding).
+✅ v2 mein `load_to_bq` ka `if not rows: return` guard pehle se tha —
+   yani khali fetch pe DELETE hota hi nahi. Ye guard baaki scripts mein
+   nahi tha.
 
-v3 SE BARQARAR (ye guards mat hatana — inhi ki wajah se data mehfooz raha):
-  ✅ load_to_bq ka `if not rows: return`   → khali fetch pe DELETE hota hi nahi
-  ✅ fetch_report_chunk: None = FAIL, [] = sach mein khali
-  ✅ fetch_reporting: koi chunk fail → poori fetch fail (adhoora natija kabhi nahi)
-  ✅ structure_get_all: adhoori list pe raise (TRUNCATE baaki sab uda deta hai)
-  ✅ run_failed → exit(1)                  → jhoota "✅ complete" nahi
+v3 KE FIX — LANDMINE DEFUSE:
+  🛡️ 1. `fetch_report_chunk` PAANCH soorat mein `[]` deta tha:
+            API error code · 5-min timeout · download fail · khali text ·
+            JSON parse error — har baar sirf log.warning.
+        `fetch_reporting` un khali chunks ko chup-chaap jod deta tha, aur
+        `load_to_bq` POORI 7-din window DELETE karke sirf bacha hua likhta.
+        Ab: None = FAIL, [] = sach mein khali. Koi chunk fail → poori
+        fetch fail (RuntimeError), kuch delete nahi hota.
+  🛡️ 2. Report table fail ho to exit code 1 (v2 chup-chaap "✅ complete" likhta).
+  🛡️ 3. Load fail ho to raise — DELETE ho chuki hai.
 
-v4 KE FIX — 25 Aug 2026 ki nakami ka ilaj:
-  🔧 1. BHAARI REPORTS KO ZYADA WAQT
-        v3 har report ko 30 × 10s = 5 minute deta tha. Magar
-        `AdType,Campaign,CampaignPackage` sab se bhaari report hai aur
-        Mintegral us ko banane mein zyada waqt leta hai — 5 minute kabhi
-        kabhi kam par jate hain, chunk `None` deta hai, poori fetch fail
-        ho jati hai.
-        Ab: dimension ke hisaab se poll attempts (bhaari ko 15 minute).
-
-  🔧 2. CHUNK FAIL PAR EK DOBARA KOSHISH
-        Aarzi masla (timeout / 5xx) ek retry se hal ho jata hai. 44/45 din
-        pehle hi theek the — sirf wo ek bachana hai.
-
-  🔧 3. `balance = None` PAR SAAF WARNING
-        Mintegral khud `'balance': None` bhej raha hai (log se saabit,
-        BigQuery mein bhi NULL). Script ki galti nahi — magar chup rehne
-        se pata nahi chalta. Ab log mein saaf likhega.
-        ⚠️ NOTE: account_balance STRUCTURE_TABLES mein hai → har run par
-           TRUNCATE. Yani balance ki HISTORY kabhi nahi banti, sirf aaj ka
-           row rehta hai. History chahiye to ise REPORTING jaisa treatment
-           dena hoga (date par delete, truncate nahi).
+v2 se BARQARAR:
+  ✅ batch load jobs · date-delete for reporting · truncate for structure
+  ✅ 14 tables · ThreadPoolExecutor(max_workers=2)
 """
 
 import os, json, logging, hashlib, requests, time, io, csv, sys
@@ -58,14 +44,16 @@ LOOKBACK_DAYS            = int(os.environ.get("LOOKBACK_DAYS", "7"))
 REPORT_URL = "https://ss-api.mintegral.com/api/v2/reports/data"
 API_URL    = "https://ss-api.mintegral.com"
 
-# 🔧 v4 FIX 1: har report ka apna poll budget (attempts × 10 second).
+# 🔧 v4: har report ka apna poll budget (attempts × 10 second).
 #    Jitni zyada dimensions, utna bhaari report, utna zyada waqt Mintegral
-#    ko chahiye. v3 sab ko 30 (5 min) deta tha — AdType us mein nahi samata.
+#    ko chahiye. v3 sab ko 30 (5 minute) deta tha — `AdType,Campaign,
+#    CampaignPackage` us mein nahi samata, aur 25-Aug-2026 ko poori run
+#    isi wajah se fail hui (baqi 44/45 din theek the).
 POLL_ATTEMPTS = {
     "AdType,Campaign,CampaignPackage":   90,   # 15 min — sab se bhaari
     "Creative,Campaign,CampaignPackage": 60,   # 10 min
     "Location,Campaign,CampaignPackage": 60,   # 10 min
-    "Package,Sub,Campaign":              60,   # 10 min — 6.7M rows
+    "Package,Sub,Campaign":              60,   # 10 min
 }
 DEFAULT_POLL_ATTEMPTS = 30                     # 5 min — halki reports
 
@@ -298,7 +286,7 @@ def fetch_report_chunk(start_date, end_date, dimension_option):
     if dimension_option:
         params["dimension_option"] = dimension_option
 
-    # 🔧 v4 FIX 1: bhaari report ko zyada poll budget
+    # 🔧 v4: bhaari report ko zyada poll budget
     attempts = POLL_ATTEMPTS.get(dimension_option, DEFAULT_POLL_ATTEMPTS)
     log.info(f"  Generating: [{dimension_option or 'daily'}] {start_date}→{end_date} "
              f"(poll budget {attempts*10}s)")
@@ -351,12 +339,11 @@ def fetch_reporting(dimension_option):
 
     while current <= end:
         chunk_end = min(current + timedelta(days=6), end)
-
         rows = fetch_report_chunk(current, chunk_end, dimension_option)
 
-        # 🔧 v4 FIX 2: aarzi masla (timeout / 5xx / hiccup) par EK dobara koshish.
+        # 🔧 v4: aarzi masla (timeout / 5xx / hiccup) par EK dobara koshish.
         #    25-Aug ko adv_by_adtype isi wajah se poori fail hui thi jabke
-        #    baqi 44 din theek the — ek retry us jaisi nakami rok deti.
+        #    baqi 44 din theek the — ek retry us jaisi nakami rok deti hai.
         if rows is None:
             log.warning(f"  ⚠️  chunk {current}..{chunk_end} fail "
                         f"[{dimension_option or 'daily'}] — 30s baad DOBARA koshish")
@@ -370,7 +357,6 @@ def fetch_reporting(dimension_option):
                       f"[{dimension_option or 'daily'}]")
             failed.append(f"{current}..{chunk_end}")
             rows = []
-
         for r in rows:
             r["_chunk_start"] = str(current)
         all_rows.extend(rows)
@@ -460,287 +446,282 @@ def fetch_adv_by_package():
     } for r in fetch_reporting("Package,Sub,Campaign")]
 
 # ─── STRUCTURE API ────────────────────────────────────────────────────────────
-def structure_get_all(endpoint, list_key="list", extra_params=None, limit=50):
-    """
-    v3: adhoori list par RAISE — kyunke load_to_bq TRUNCATE karta hai.
-
-    🔧 v4.1 — PAGINATION KA FIX (25-Aug-2026):
-       Pehle `limit=100` tha aur loop `len(items) < limit` par tootta tha.
-       Magar Mintegral chahe kuch bhi maango, EK PAGE PAR 50 hi deta hai —
-       to `50 < 100` hamesha TRUE, aur page 2 kabhi chalta hi nahi tha.
-       Nateeja: campaigns 90 ki jagah 50 aaye (TRUNCATE se 40 gum ho gaye).
-
-       Ab do cheezein badli hain:
-         · limit=50   → jo Mintegral waqai deta hai
-         · loop ab KHAALI page par tootta hai, adhoore page par nahi —
-           yani chahe API kitne bhi de, poori list aayegi.
-    """
-    rows, page = [], 1
+def structure_get_all(path, page_param="page", limit_param="limit", limit=50):
+    """v3: adhoori list pe raise — TRUNCATE baaki sab uda deta hai."""
+    all_items = []
+    page = 1
     while True:
-        params = {"page": page, "limit": limit}
-        if extra_params:
-            params.update(extra_params)
+        headers = get_headers()
+        params  = {page_param: page, limit_param: limit}
         try:
-            r = requests.get(f"{API_URL}{endpoint}", params=params,
-                             headers=get_headers(), timeout=60)
-            data = r.json()
+            resp = requests.get(f"{API_URL}{path}", params=params, headers=headers, timeout=60)
+            data = resp.json()
+            code = str(data.get("code", ""))
+            if code not in ("200", "0"):
+                if page == 1:
+                    raise RuntimeError(f"{path} error on page 1: code={code} "
+                                       f"msg={data.get('msg')}")
+                raise RuntimeError(f"{path} error on page {page} — refusing partial "
+                                   f"list (TRUNCATE would wipe the rest): code={code}")
+            inner = data.get("data", {})
+            items = inner.get("list", []) if isinstance(inner, dict) else []
+            if not items:
+                break
+            all_items.extend(items)
+            total = inner.get("total", 0)
+            log.info(f"  {path} page={page} got={len(items)} total={total}")
+            if len(all_items) >= total or len(items) < limit:
+                break
+            page += 1
+            time.sleep(0.3)
+        except RuntimeError:
+            raise
         except Exception as e:
-            raise RuntimeError(f"{endpoint} page {page}: {e}")
-
-        if str(data.get("code")) not in ("200", "0"):
-            # 🔧 v4.1: asal response bhi dikhayein. `code=None msg=None` se
-            #    kuch pata nahi chalta — 25-Aug ko /offer aur /creative isi
-            #    tarah fail huye the aur wajah nazar hi nahi aayi.
-            raise RuntimeError(
-                f"{endpoint} page {page}: code={data.get('code')} "
-                f"msg={data.get('msg')} | response: {str(data)[:300]}")
-
-        d     = data.get("data") or {}
-        items = d.get(list_key) or d.get("data") or []
-
-        # 🔧 v4.1: sirf KHAALI page par ruko. Adhoora page (misaal 40/50)
-        #    aakhri page ho sakta hai — magar us ka faisla API ko karne dein,
-        #    hum ek page aur maang kar tasdeeq karte hain.
-        if not items:
-            break
-
-        rows.extend(items)
-        page += 1
-        if page > 200:
-            raise RuntimeError(f"{endpoint}: 200+ pages — pagination loop?")
-        time.sleep(0.3)
-
-    return rows
+            # 🛡️ v3: network/parse error bhi adhoori list deta tha
+            raise RuntimeError(f"{path} failed on page {page}: {e}")
+    return all_items
 
 def fetch_campaigns():
     log.info("Fetching Campaigns...")
-    out = []
-    for c in structure_get_all("/api/open/v1/campaign"):
-        out.append({
-            "campaign_id":    str(c.get("id") or c.get("campaign_id") or ""),
-            "campaign_name":  c.get("campaign_name") or c.get("name"),
-            "package_name":   c.get("package_name"),
-            "platform":       c.get("platform"),
-            "status":         str(c.get("status") or ""),
-            "promotion_type": str(c.get("promotion_type") or ""),
-            "category":       str(c.get("category") or ""),
-            "preview_url":    c.get("preview_url"),
-            "maintain_by":    c.get("maintain_by"),
-            "_ingested_at":   now_ts(),
-        })
-    log.info(f"  Fetched {len(out)} campaigns")
-    return out
+    items = structure_get_all("/api/open/v1/campaign", limit=50)
+    rows = [{
+        "campaign_id":    str(c.get("campaign_id", "")),
+        "campaign_name":  c.get("campaign_name"),
+        "package_name":   c.get("package_name"),
+        "platform":       c.get("platform"),
+        "status":         c.get("status"),
+        "promotion_type": c.get("promotion_type"),
+        "category":       json.dumps(c.get("category")) if isinstance(c.get("category"), list) else str(c.get("category") or ""),
+        "preview_url":    c.get("preview_url"),
+        "maintain_by":    c.get("maintain_by"),
+        "_ingested_at":   now_ts(),
+    } for c in items]
+    log.info(f"  Fetched {len(rows)} campaigns")
+    return rows
 
 def fetch_offers():
     log.info("Fetching Offers...")
-    out = []
-    for o in structure_get_all("/api/open/v1/offer"):
-        out.append({
-            "offer_id":        str(o.get("id") or o.get("offer_id") or ""),
-            "offer_name":      o.get("offer_name") or o.get("name"),
-            "offer_uuid":      o.get("uuid") or o.get("offer_uuid"),
-            "campaign_id":     str(o.get("campaign_id") or ""),
-            "campaign_name":   o.get("campaign_name"),
-            "status":          str(o.get("status") or ""),
-            "bid_type":        str(o.get("bid_type") or ""),
-            "bid_rate":        safe_float(o.get("bid_rate") or o.get("bid")),
-            "country_code":    str(o.get("country_code") or ""),
-            "start_time":      str(o.get("start_time") or ""),
-            "end_time":        str(o.get("end_time") or ""),
-            "tracking_method": str(o.get("tracking_method") or ""),
-            "click_url":       o.get("click_url") or o.get("tracking_link"),
-            "target_ad_type":  str(o.get("target_ad_type") or ""),
-            "currency":        str(o.get("currency") or ""),
-            "maintain_by":     o.get("maintain_by"),
-            "_ingested_at":    now_ts(),
-        })
-    log.info(f"  Fetched {len(out)} offers")
-    return out
+    items = structure_get_all("/api/open/v1/offers", limit=50)
+    rows = [{
+        "offer_id":        str(o.get("offer_id", "")),
+        "offer_name":      o.get("offer_name"),
+        "offer_uuid":      o.get("uuid"),
+        "campaign_id":     str(o.get("campaign_id", "")),
+        "campaign_name":   o.get("campaign_name"),
+        "status":          o.get("status"),
+        "bid_type":        o.get("bid_type"),
+        "bid_rate":        safe_float(o.get("bid_rate")),
+        "country_code":    o.get("country_code"),
+        "start_time":      o.get("start_time"),
+        "end_time":        o.get("end_time"),
+        "tracking_method": o.get("tracking_method"),
+        "click_url":       o.get("click_url"),
+        "target_ad_type":  o.get("target_ad_type"),
+        "currency":        o.get("currency"),
+        "maintain_by":     o.get("maintain_by"),
+        "_ingested_at":    now_ts(),
+    } for o in items]
+    log.info(f"  Fetched {len(rows)} offers")
+    return rows
 
 def fetch_creatives():
     log.info("Fetching Creatives...")
-    out = []
-    for c in structure_get_all("/api/open/v1/creative"):
-        out.append({
-            "creative_id":   str(c.get("id") or c.get("creative_id") or ""),
-            "creative_name": c.get("name") or c.get("creative_name"),
-            "creative_type": str(c.get("type") or c.get("creative_type") or ""),
-            "width":         safe_int(c.get("width")),
-            "height":        safe_int(c.get("height")),
-            "duration":      safe_int(c.get("duration")),
-            "file_size":     safe_int(c.get("file_size") or c.get("size")),
-            "status":        str(c.get("status") or ""),
-            "url":           c.get("url") or c.get("creative_url"),
+    items = structure_get_all("/api/open/v1/creatives/source", limit=200)
+    rows = []
+    for c in items:
+        resolution = c.get("resolution") or ""
+        width, height = None, None
+        if "x" in str(resolution):
+            parts  = str(resolution).split("x")
+            width  = safe_int(parts[0])
+            height = safe_int(parts[1]) if len(parts) > 1 else None
+        rows.append({
+            "creative_id":   c.get("creative_md5") or "",
+            "creative_name": c.get("creative_name"),
+            "creative_type": c.get("creative_type"),
+            "width":         width,
+            "height":        height,
+            "duration":      None,
+            "file_size":     safe_int(c.get("size")),
+            "status":        None,
+            "url":           None,
             "_ingested_at":  now_ts(),
         })
-    log.info(f"  Fetched {len(out)} creatives")
-    return out
+    log.info(f"  Fetched {len(rows)} creatives")
+    return rows
 
 def fetch_audiences():
     log.info("Fetching Audiences...")
-    out = []
-    for a in structure_get_all("/api/open/v1/audience"):
-        out.append({
-            "audience_id":   str(a.get("id") or a.get("audience_id") or ""),
-            "audience_name": a.get("name") or a.get("audience_name"),
-            "audience_type": str(a.get("type") or ""),
-            "status":        str(a.get("status") or ""),
-            "user_count":    safe_int(a.get("user_count") or a.get("count")),
-            "_ingested_at":  now_ts(),
-        })
-    log.info(f"  Fetched {len(out)} audiences")
-    # NOTE: 0 aana NORMAL hai — Mintegral par audiences banaye hi nahi gaye.
-    #       load_to_bq isay chup-chaap skip karega (kuch delete nahi hoga),
-    #       aur run_failed set NAHI hota. Ye nakami ka sabab nahi hai.
-    return out
-
-def fetch_creative_sets():
-    log.info("Fetching Creative Sets...")
-    out = []
-    for cs in structure_get_all("/api/open/v1/creative_set"):
-        cids = cs.get("creative_ids") or cs.get("creatives") or []
-        if isinstance(cids, list):
-            cids = ",".join(str(x) for x in cids)
-        out.append({
-            "creative_set_id": str(cs.get("id") or ""),
-            "name":            cs.get("name"),
-            "offer_id":        str(cs.get("offer_id") or ""),
-            "status":          str(cs.get("status") or ""),
-            "creative_ids":    str(cids),
-            "_ingested_at":    now_ts(),
-        })
-    log.info(f"  Fetched {len(out)} creative sets")
-    return out
+    items = structure_get_all("/api/open/v1/audience", limit=500)
+    rows = [{
+        "audience_id":   str(a.get("ta_id") or ""),
+        "audience_name": a.get("ta_name"),
+        "audience_type": str(a.get("ta_type") or ""),
+        "status":        str(a.get("area_type") or ""),
+        "user_count":    None,
+        "_ingested_at":  now_ts(),
+    } for a in items]
+    log.info(f"  Fetched {len(rows)} audiences")
+    return rows
 
 def fetch_account_balance():
     log.info("Fetching Account Balance...")
     rows = []
     try:
-        r = requests.get(f"{API_URL}/api/open/v1/balance",
-                         headers=get_headers(), timeout=30)
-        data = r.json()
-        log.info(f"  Balance response: {str(data)[:200]}")
+        resp = requests.get(f"{API_URL}/api/open/v1/account/balance",
+                            headers=get_headers(), timeout=30)
+        data = resp.json()
+        log.info(f"  Balance response: {data}")
         if str(data.get("code")) in ("200", "0"):
-            d    = data.get("data") or {}
-            lst  = d.get("list") or []
+            d   = data.get("data") or {}
+            lst = d.get("list") or []
             item = lst[0] if lst else d
-            bal  = safe_float(item.get("balance") or item.get("amount"))
-
-            # 🔧 v4 FIX 3: Mintegral khud `balance: None` bhej raha hai
-            #    (2026-08-25 ke log se saabit; BigQuery mein bhi NULL).
-            #    Script ki galti nahi — magar chup rehne se pata nahi chalta.
-            if bal is None:
-                log.warning("  ⚠️  Mintegral ne balance=None bheja — API par "
-                            "balance visibility band ho sakti hai. Account "
-                            "manager se poochhein. (Table phir bhi likhi jayegi.)")
-
             rows.append({
                 "date":         str(datetime.utcnow().date()),
-                "balance":      bal,
-                "currency":     str(item.get("currency") or "USD"),
-                "credit_limit": safe_float(item.get("credit_limit")),
+                "balance":      safe_float(item.get("balance") or item.get("amount")),
+                "currency":     item.get("currency", "USD"),
+                "credit_limit": safe_float(item.get("credit_limit") or item.get("credit")),
                 "_ingested_at": now_ts(),
             })
     except Exception as e:
         log.warning(f"  Balance error: {e}")
-    # ⚠️ account_balance STRUCTURE_TABLES mein hai → har run par TRUNCATE.
-    #    Yani balance ki HISTORY nahi banti, sirf aaj ka row rehta hai.
+    return rows
+
+def fetch_creative_sets():
+    log.info("Fetching Creative Sets...")
+    items = structure_get_all("/api/open/v1/creative_sets", limit=50)
+    rows = []
+    for cs in items:
+        creatives    = cs.get("creatives") or []
+        creative_ids = [c.get("creative_md5") for c in creatives if c.get("creative_md5")]
+        rows.append({
+            "creative_set_id": str(cs.get("creative_set_id") or ""),
+            "name":            cs.get("creative_set_name"),
+            "offer_id":        str(cs.get("offer_id") or ""),
+            "status":          str(cs.get("combination_method") or ""),
+            "creative_ids":    json.dumps(creative_ids),
+            "_ingested_at":    now_ts(),
+        })
+    log.info(f"  Fetched {len(rows)} creative sets")
     return rows
 
 def fetch_app_names():
-    """Campaigns se package→app_name mapping."""
-    log.info("Fetching App Names from campaigns...")
-    # 🔧 v4.1: pehle yahan apna alag pagination loop tha jis mein wahi
-    #    `limit=100` + `len < limit` wala bug tha — is liye 56 ki jagah 43
-    #    packages milte the. Ab structure_get_all hi use karte hain, taake
-    #    pagination ki logic EK jagah rahe aur dobara na tootay.
-    packages = {}
-    for c in structure_get_all("/api/open/v1/campaign"):
-        pkg = c.get("package_name")
-        if pkg and pkg not in packages:
-            packages[pkg] = {
-                "app_name": c.get("campaign_name") or c.get("name"),
-                "platform": c.get("platform"),
-            }
+    log.info("Fetching App Names...")
+    rows = []
+    all_campaigns = []
+    page = 1
+    while True:
+        camp_resp = requests.get(
+            f"{API_URL}/api/open/v1/campaign",
+            params={"page": page, "limit": 50},
+            headers=get_headers(), timeout=60
+        ).json()
+        camp_list = (camp_resp.get("data") or {}).get("list") or []
+        if not camp_list:
+            break
+        all_campaigns.extend(camp_list)
+        total = (camp_resp.get("data") or {}).get("total", 0)
+        if len(all_campaigns) >= total:
+            break
+        page += 1
 
-    rows = [{
-        "package_name": pkg,
-        "app_name":     info["app_name"],
-        "platform":     info["platform"],
-        "_ingested_at": now_ts(),
-    } for pkg, info in packages.items()]
+    packages = list({c.get("package_name") for c in all_campaigns if c.get("package_name")})
     log.info(f"  Found {len(packages)} unique package names")
+    if not packages:
+        return rows
+
+    for i in range(0, len(packages), 50):
+        chunk = packages[i:i+50]
+        resp  = requests.post(
+            f"{API_URL}/api/open/v1/target-apps/app-name",
+            json={"package_name": ",".join(chunk)},
+            headers=get_headers(), timeout=60
+        ).json()
+        if str(resp.get("code")) == "200":
+            for a in resp.get("data") or []:
+                rows.append({
+                    "package_name": a.get("package_name"),
+                    "app_name":     a.get("app_name"),
+                    "platform":     None,
+                    "_ingested_at": now_ts(),
+                })
+        else:
+            # 🛡️ v3: app_names TRUNCATE hoti hai — adhoora likhna mapping uda deta hai
+            raise RuntimeError(f"app-name lookup failed for chunk {i//50+1}: {resp}")
+    log.info(f"  Fetched {len(rows)} app names")
     return rows
 
-# ─── BIGQUERY ────────────────────────────────────────────────────────────────
-def get_bq():
+# ─── BIGQUERY ─────────────────────────────────────────────────────────────────
+def get_bq_client():
     creds = service_account.Credentials.from_service_account_info(
         json.loads(GCP_CREDENTIALS_JSON),
         scopes=["https://www.googleapis.com/auth/cloud-platform"])
     return bigquery.Client(project=GCP_PROJECT, credentials=creds)
 
 def ensure_dataset(client):
-    ds_id = f"{GCP_PROJECT}.{BQ_DATASET}"
-    try:
-        client.get_dataset(ds_id)
+    try: client.get_dataset(BQ_DATASET)
     except Exception:
-        ds = bigquery.Dataset(ds_id); ds.location = "US"
-        client.create_dataset(ds); log.info(f"  Created dataset: {BQ_DATASET}")
+        log.info(f"Creating dataset {BQ_DATASET}")
+        client.create_dataset(bigquery.Dataset(f"{GCP_PROJECT}.{BQ_DATASET}"))
 
 def ensure_table(client, name):
-    tid = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
-    try:
-        client.get_table(tid); return
+    ref = client.dataset(BQ_DATASET).table(name)
+    try: client.get_table(ref)
     except Exception:
-        pass
-    tbl = bigquery.Table(tid, schema=SCHEMAS[name])
-    if name in REPORTING_TABLES:
-        tbl.time_partitioning = bigquery.TimePartitioning(field="date")
-    client.create_table(tbl)
-    log.info(f"  Created table: {name}")
+        log.info(f"Creating table {name}")
+        client.create_table(bigquery.Table(ref, schema=SCHEMAS[name]))
 
 def load_to_bq(client, name, rows):
-    """
-    🛡️ AHEM: `if not rows: return` — khali fetch par kuch DELETE nahi hota.
-    AdMob-1 ne 21-Aug ko yehi guard na hone se ad_units_dim gum kar di thi.
-    """
+    """v3: khali → kuch mat chhuo (v2 jaisa); DELETE/load fail → raise."""
     if not rows:
         log.warning(f"  ⚠️  No rows for {name} — nothing deleted, nothing loaded")
         return
 
-    tid = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
-    if name in REPORTING_TABLES:
-        dates = sorted({r["date"] for r in rows if r.get("date")})
-        if dates:
-            client.query(
-                f"DELETE FROM `{tid}` WHERE date BETWEEN '{dates[0]}' AND '{dates[-1]}'"
-            ).result()
-        job_config = bigquery.LoadJobConfig(
-            schema=SCHEMAS[name], write_disposition="WRITE_APPEND")
-    else:
-        job_config = bigquery.LoadJobConfig(
-            schema=SCHEMAS[name], write_disposition="WRITE_TRUNCATE")
-
-    client.load_table_from_json(rows, tid, job_config=job_config).result()
-    log.info(f"  ✅ Loaded {len(rows):,} rows → {name}")
-
-# ─── MAIN ────────────────────────────────────────────────────────────────────
-def main():
+    table_ref = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
     start, end = get_date_range()
-    log.info("🎯 Mintegral Advertiser → BigQuery v4 (14 tables)")
-    log.info(f"   Date range: {start} → {end} ({LOOKBACK_DAYS} days)")
-    log.info(f"   Dataset:    {BQ_DATASET}")
 
-    bq = get_bq()
+    if name in REPORTING_TABLES:
+        try:
+            client.query(
+                f"DELETE FROM `{table_ref}` WHERE date BETWEEN '{start}' AND '{end}'"
+            ).result()
+            log.info(f"  Cleared {name} ({start} to {end})")
+        except Exception as e:
+            log.error(f"  🚨 Could not clear {name}: {e}")
+            raise                                    # 🛡️ v3
+    elif name in STRUCTURE_TABLES:
+        try:
+            client.query(f"TRUNCATE TABLE `{table_ref}`").result()
+            log.info(f"  Truncated {name}")
+        except Exception as e:
+            log.error(f"  🚨 Could not truncate {name}: {e}")
+            raise                                    # 🛡️ v3
+
+    try:
+        job_config = bigquery.LoadJobConfig(
+            schema=SCHEMAS[name],
+            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+        )
+        client.load_table_from_json(rows, table_ref, job_config=job_config).result()
+        log.info(f"  ✅ {len(rows):,} rows → {name}")
+    except Exception as e:
+        log.error(f"  🚨 Load job failed [{name}] AFTER clear: {e}")
+        raise                                        # 🛡️ v3
+
+# ─── MAIN ─────────────────────────────────────────────────────────────────────
+def main():
+    log.info("🚀 Mintegral Advertiser → BigQuery COMPLETE sync v3")
+    log.info(f"   Lookback: {LOOKBACK_DAYS} days")
+
+    bq = get_bq_client()
     ensure_dataset(bq)
-    for name in SCHEMAS:
-        ensure_table(bq, name)
+    for t in SCHEMAS:
+        ensure_table(bq, t)
 
     run_failed = False
 
-    # ── REPORTING (parallel) ──
-    log.info("\n── Reporting APIs (parallel) ──")
-    reporting_fns = {
+    log.info("── Reporting (parallel) ──")
+    report_tasks = {
         "adv_performance_daily": fetch_adv_performance_daily,
         "adv_by_campaign":       fetch_adv_by_campaign,
         "adv_by_offer":          fetch_adv_by_offer,
@@ -750,47 +731,48 @@ def main():
         "adv_by_package":        fetch_adv_by_package,
     }
     results = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = {ex.submit(fn): name for name, fn in reporting_fns.items()}
-        for fut in as_completed(futures):
-            name = futures[fut]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = {executor.submit(fn): name for name, fn in report_tasks.items()}
+        for future in as_completed(futures):
+            name = futures[future]
             try:
-                results[name] = fut.result()
-                log.info(f"  ✓ {name}: {len(results[name])} rows")
+                results[name] = future.result()
+                log.info(f"  Finished {name}: {len(results[name])} rows")
             except Exception as e:
-                # 🛡️ adhoora natija kabhi accept nahi — poori table skip
                 log.error(f"  🚨 Failed {name}: {e}")
-                results[name] = []
-                run_failed = True
+                results[name] = []       # ✅ khali → load_to_bq skip karega
+                run_failed = True        # 🛡️ lekin exit code 1
 
-    for name, rows in results.items():
-        load_to_bq(bq, name, rows)
+    for name in report_tasks:
+        try:
+            load_to_bq(bq, name, results.get(name, []))
+        except Exception as e:
+            log.error(f"  🚨 load failed {name}: {e}")
+            run_failed = True
 
-    # ── STRUCTURE (sequential) ──
-    log.info("\n── Structure APIs ──")
-    structure_fns = {
-        "campaigns":       fetch_campaigns,
-        "offers":          fetch_offers,
-        "creatives":       fetch_creatives,
-        "audiences":       fetch_audiences,
-        "account_balance": fetch_account_balance,
-        "creative_sets":   fetch_creative_sets,
-        "app_names":       fetch_app_names,
-    }
-    for name, fn in structure_fns.items():
+    log.info("── Structure ──")
+    structure_tasks = [
+        ("campaigns",       fetch_campaigns),
+        ("offers",          fetch_offers),
+        ("creatives",       fetch_creatives),
+        ("audiences",       fetch_audiences),
+        ("account_balance", fetch_account_balance),
+        ("creative_sets",   fetch_creative_sets),
+        ("app_names",       fetch_app_names),
+    ]
+    for name, fn in structure_tasks:
         try:
             load_to_bq(bq, name, fn())
         except Exception as e:
-            # 🛡️ TRUNCATE table par adhoori list = baqi sab udh jata
             log.error(f"  🚨 {name} FAILED: {e}")
             run_failed = True
 
-    log.info("\n" + "=" * 60)
+    # 🛡️ v3: "✅ complete!" jhoot na bole
     if run_failed:
         log.error("❌ One or more tables FAILED — their data was NOT refreshed "
                   "(existing rows preserved).")
         sys.exit(1)
-    log.info("✅ Mintegral Advertiser sync complete!")
+    log.info("✅ Mintegral Advertiser sync v3 complete! 14 tables loaded.")
 
 if __name__ == "__main__":
     main()
