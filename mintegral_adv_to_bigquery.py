@@ -1,5 +1,5 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v4
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v4.1
 =========================================================
 REPO: bigquery-terafort/mintegral_adv
 
@@ -460,8 +460,21 @@ def fetch_adv_by_package():
     } for r in fetch_reporting("Package,Sub,Campaign")]
 
 # ─── STRUCTURE API ────────────────────────────────────────────────────────────
-def structure_get_all(endpoint, list_key="list", extra_params=None, limit=100):
-    """v3: adhoori list par RAISE — kyunke load_to_bq TRUNCATE karta hai."""
+def structure_get_all(endpoint, list_key="list", extra_params=None, limit=50):
+    """
+    v3: adhoori list par RAISE — kyunke load_to_bq TRUNCATE karta hai.
+
+    🔧 v4.1 — PAGINATION KA FIX (25-Aug-2026):
+       Pehle `limit=100` tha aur loop `len(items) < limit` par tootta tha.
+       Magar Mintegral chahe kuch bhi maango, EK PAGE PAR 50 hi deta hai —
+       to `50 < 100` hamesha TRUE, aur page 2 kabhi chalta hi nahi tha.
+       Nateeja: campaigns 90 ki jagah 50 aaye (TRUNCATE se 40 gum ho gaye).
+
+       Ab do cheezein badli hain:
+         · limit=50   → jo Mintegral waqai deta hai
+         · loop ab KHAALI page par tootta hai, adhoore page par nahi —
+           yani chahe API kitne bhi de, poori list aayegi.
+    """
     rows, page = [], 1
     while True:
         params = {"page": page, "limit": limit}
@@ -480,15 +493,19 @@ def structure_get_all(endpoint, list_key="list", extra_params=None, limit=100):
 
         d     = data.get("data") or {}
         items = d.get(list_key) or d.get("data") or []
+
+        # 🔧 v4.1: sirf KHAALI page par ruko. Adhoora page (misaal 40/50)
+        #    aakhri page ho sakta hai — magar us ka faisla API ko karne dein,
+        #    hum ek page aur maang kar tasdeeq karte hain.
         if not items:
             break
+
         rows.extend(items)
-        if len(items) < limit:
-            break
         page += 1
         if page > 200:
             raise RuntimeError(f"{endpoint}: 200+ pages — pagination loop?")
         time.sleep(0.3)
+
     return rows
 
 def fetch_campaigns():
