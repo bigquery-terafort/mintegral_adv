@@ -1,5 +1,5 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v3
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v5
 =========================================================
 REPO: bigquery-terafort/mintegral_adv
 
@@ -672,41 +672,80 @@ def ensure_table(client, name):
         client.create_table(bigquery.Table(ref, schema=SCHEMAS[name]))
 
 def load_to_bq(client, name, rows):
-    """v3: khali → kuch mat chhuo (v2 jaisa); DELETE/load fail → raise."""
+    """
+    v5 — ATOMIC SWAP.
+
+    🔴 v3/v4 KA LANDMINE (25-Aug-2026 ko phata):
+        v3 pehle DELETE karta tha, phir load. Do alag qadam.
+        Agar beech mein process MARE — GitHub cancel, timeout, runner
+        crash — to DELETE ho chuki hoti hai aur load kabhi nahi hota.
+
+        `except: raise` guard yahan BE-KAAR hai: cancel koi exception
+        nahi, process seedha SIGKILL se marta hai — koi `except` chalta
+        hi nahi.
+
+        Us din: LOOKBACK 250 din par tha → adv_by_package ne 7.1 MILLION
+        rows uthaye → load lamba chala → 42 minute par run cancel →
+        DELETE ho chuki thi → table 0 ROWS. 229 din ka data gaya.
+
+    ✅ v5 KA TAREEQA — do qadam, dono mehfooz:
+        QADAM 1: rows STAGING table mein load karo.
+                 Asal table BILKUL nahi chhoota. Yahan mare → kuch nahi hua.
+
+        QADAM 2: ek BEGIN/COMMIT TRANSACTION mein DELETE + INSERT.
+                 BigQuery is ko atomic rakhta hai — beech mein mare to
+                 KHUD ROLLBACK kar deta hai. Purana data salamat.
+
+    ⚠️ TRUNCATE ki jagah `DELETE ... WHERE TRUE` — TRUNCATE DDL hai aur
+       BigQuery transaction ke andar DDL allow nahi karta.
+    """
     if not rows:
         log.warning(f"  ⚠️  No rows for {name} — nothing deleted, nothing loaded")
         return
 
-    table_ref = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
+    table_ref  = f"{GCP_PROJECT}.{BQ_DATASET}.{name}"
+    stg_ref    = f"{GCP_PROJECT}.{BQ_DATASET}._stg_{name}"
     start, end = get_date_range()
 
-    if name in REPORTING_TABLES:
-        try:
-            client.query(
-                f"DELETE FROM `{table_ref}` WHERE date BETWEEN '{start}' AND '{end}'"
-            ).result()
-            log.info(f"  Cleared {name} ({start} to {end})")
-        except Exception as e:
-            log.error(f"  🚨 Could not clear {name}: {e}")
-            raise                                    # 🛡️ v3
-    elif name in STRUCTURE_TABLES:
-        try:
-            client.query(f"TRUNCATE TABLE `{table_ref}`").result()
-            log.info(f"  Truncated {name}")
-        except Exception as e:
-            log.error(f"  🚨 Could not truncate {name}: {e}")
-            raise                                    # 🛡️ v3
-
+    # ── QADAM 1: STAGING (asal table ko haath nahi lagta) ────────────────
     try:
         job_config = bigquery.LoadJobConfig(
             schema=SCHEMAS[name],
-            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         )
-        client.load_table_from_json(rows, table_ref, job_config=job_config).result()
-        log.info(f"  ✅ {len(rows):,} rows → {name}")
+        client.load_table_from_json(rows, stg_ref, job_config=job_config).result()
+        log.info(f"  📦 staging: {len(rows):,} rows → _stg_{name}")
     except Exception as e:
-        log.error(f"  🚨 Load job failed [{name}] AFTER clear: {e}")
-        raise                                        # 🛡️ v3
+        log.error(f"  🚨 staging load failed [{name}]: {e}  — asal table SALAMAT")
+        raise
+
+    # ── QADAM 2: ATOMIC SWAP ────────────────────────────────────────────
+    if name in REPORTING_TABLES:
+        clear_sql = f"DELETE FROM `{table_ref}` WHERE date BETWEEN '{start}' AND '{end}';"
+        what      = f"({start} to {end})"
+    else:
+        clear_sql = f"DELETE FROM `{table_ref}` WHERE TRUE;"
+        what      = "(poori table)"
+
+    swap_sql = f"""
+    BEGIN TRANSACTION;
+      {clear_sql}
+      INSERT INTO `{table_ref}` SELECT * FROM `{stg_ref}`;
+    COMMIT TRANSACTION;
+    """
+    try:
+        client.query(swap_sql).result()
+        log.info(f"  ✅ {len(rows):,} rows → {name}  {what}  [atomic swap]")
+    except Exception as e:
+        log.error(f"  🚨 swap failed [{name}]: {e}")
+        log.error(f"     → BigQuery ne ROLLBACK kiya. Purana data SALAMAT hai.")
+        raise
+    finally:
+        # staging saaf karo — na ho to bhi koi masla nahi
+        try:
+            client.query(f"DROP TABLE IF EXISTS `{stg_ref}`").result()
+        except Exception:
+            pass
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 def main():
