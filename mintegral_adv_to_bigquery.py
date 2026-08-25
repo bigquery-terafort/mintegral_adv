@@ -1,5 +1,5 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v5
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v6
 =========================================================
 REPO: bigquery-terafort/mintegral_adv
 
@@ -25,7 +25,7 @@ v2 se BARQARAR:
   ✅ 14 tables · ThreadPoolExecutor(max_workers=2)
 """
 
-import os, json, logging, hashlib, requests, time, io, csv, sys
+import os, json, logging, hashlib, requests, time, io, csv, sys, tempfile
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from google.cloud import bigquery
@@ -707,17 +707,53 @@ def load_to_bq(client, name, rows):
     stg_ref    = f"{GCP_PROJECT}.{BQ_DATASET}._stg_{name}"
     start, end = get_date_range()
 
-    # ── QADAM 1: STAGING (asal table ko haath nahi lagta) ────────────────
+    # ── QADAM 1: STAGING — DISK ke zariye, memory ke zariye NAHI ────────
+    #
+    # 🔴 v5 KA MASLA (25-Aug-2026, do baar):
+    #     `load_table_from_json(rows, ...)` POORI list ko ek saath JSON
+    #     mein badalta hai. adv_by_package par 7.1 MILLION rows hain:
+    #         list khud            ≈  8.5 GB   (har dict ~1.2 KB)
+    #         + JSON serialization ≈  8.5 GB
+    #         ────────────────────────────────
+    #                              ≈ 17 GB
+    #     GitHub runner ke paas 16 GB hai → process OOM se MAARA jata hai
+    #     → GitHub log mein "The operation was canceled" likhta hai.
+    #     (Dono baar THEEK adv_by_package par ruki — ittefaq nahi tha.)
+    #
+    # ✅ v6: rows ko 50,000 ke tukron mein NDJSON file par likho, aur
+    #     likhte hi list se HATA do. Phir file se load karo — BigQuery
+    #     use stream karta hai, memory mein nahi rakhta.
+    #     Peak memory: poori list ki jagah sirf ek tukra.
+    total = len(rows)
+    tmp_path = None
     try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".ndjson",
+                                         delete=False, encoding="utf-8") as fh:
+            tmp_path = fh.name
+            while rows:
+                batch = rows[:50_000]
+                del rows[:50_000]          # 🔑 memory turant free
+                for r in batch:
+                    fh.write(json.dumps(r, default=str) + "\n")
+                del batch
+
         job_config = bigquery.LoadJobConfig(
             schema=SCHEMAS[name],
+            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         )
-        client.load_table_from_json(rows, stg_ref, job_config=job_config).result()
-        log.info(f"  📦 staging: {len(rows):,} rows → _stg_{name}")
+        with open(tmp_path, "rb") as fh:
+            client.load_table_from_file(fh, stg_ref, job_config=job_config).result()
+        log.info(f"  📦 staging: {total:,} rows → _stg_{name}")
     except Exception as e:
         log.error(f"  🚨 staging load failed [{name}]: {e}  — asal table SALAMAT")
         raise
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
     # ── QADAM 2: ATOMIC SWAP ────────────────────────────────────────────
     if name in REPORTING_TABLES:
@@ -735,7 +771,8 @@ def load_to_bq(client, name, rows):
     """
     try:
         client.query(swap_sql).result()
-        log.info(f"  ✅ {len(rows):,} rows → {name}  {what}  [atomic swap]")
+        # ⚠️ `rows` ab khaali hai (upar tukron mein hata di gayi) — `total` use karo
+        log.info(f"  ✅ {total:,} rows → {name}  {what}  [atomic swap]")
     except Exception as e:
         log.error(f"  🚨 swap failed [{name}]: {e}")
         log.error(f"     → BigQuery ne ROLLBACK kiya. Purana data SALAMAT hai.")
