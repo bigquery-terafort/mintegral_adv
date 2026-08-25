@@ -1,5 +1,5 @@
 """
-Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v4.1
+Mintegral Advertiser → BigQuery  ·  COMPLETE PIPELINE v4.2
 =========================================================
 REPO: bigquery-terafort/mintegral_adv
 
@@ -488,8 +488,12 @@ def structure_get_all(endpoint, list_key="list", extra_params=None, limit=50):
             raise RuntimeError(f"{endpoint} page {page}: {e}")
 
         if str(data.get("code")) not in ("200", "0"):
-            raise RuntimeError(f"{endpoint} page {page}: "
-                               f"code={data.get('code')} msg={data.get('msg')}")
+            # 🔧 v4.1: asal response bhi dikhayein. `code=None msg=None` se
+            #    kuch pata nahi chalta — 25-Aug ko /offer aur /creative isi
+            #    tarah fail huye the aur wajah nazar hi nahi aayi.
+            raise RuntimeError(
+                f"{endpoint} page {page}: code={data.get('code')} "
+                f"msg={data.get('msg')} | response: {str(data)[:300]}")
 
         d     = data.get("data") or {}
         items = d.get(list_key) or d.get("data") or []
@@ -646,35 +650,18 @@ def fetch_account_balance():
 def fetch_app_names():
     """Campaigns se package→app_name mapping."""
     log.info("Fetching App Names from campaigns...")
+    # 🔧 v4.1: pehle yahan apna alag pagination loop tha jis mein wahi
+    #    `limit=100` + `len < limit` wala bug tha — is liye 56 ki jagah 43
+    #    packages milte the. Ab structure_get_all hi use karte hain, taake
+    #    pagination ki logic EK jagah rahe aur dobara na tootay.
     packages = {}
-    page = 1
-    while True:
-        try:
-            camp_resp = requests.get(
-                f"{API_URL}/api/open/v1/campaign",
-                params={"page": page, "limit": 100},
-                headers=get_headers(), timeout=60,
-            ).json()
-        except Exception as e:
-            log.warning(f"  app_names page {page} error: {e}")
-            break
-        camp_list = (camp_resp.get("data") or {}).get("list") or []
-        if not camp_list:
-            break
-        for c in camp_list:
-            pkg = c.get("package_name")
-            if pkg and pkg not in packages:
-                packages[pkg] = {
-                    "app_name": c.get("campaign_name") or c.get("name"),
-                    "platform": c.get("platform"),
-                }
-        if len(camp_list) < 100:
-            break
-        page += 1
-        if page > 200:
-            log.warning("  app_names: 200+ pages — rukte hain")
-            break
-        time.sleep(0.3)
+    for c in structure_get_all("/api/open/v1/campaign"):
+        pkg = c.get("package_name")
+        if pkg and pkg not in packages:
+            packages[pkg] = {
+                "app_name": c.get("campaign_name") or c.get("name"),
+                "platform": c.get("platform"),
+            }
 
     rows = [{
         "package_name": pkg,
