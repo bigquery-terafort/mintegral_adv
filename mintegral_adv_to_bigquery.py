@@ -54,8 +54,14 @@ POLL_ATTEMPTS = {
     "Creative,Campaign,CampaignPackage": 60,   # 10 min
     "Location,Campaign,CampaignPackage": 60,   # 10 min
     "Package,Sub,Campaign":              60,   # 10 min
+    # 🔧 v4.1 (2026-09-21): ye do bhi 5 min mein timeout ho rahe the —
+    #    21-Sep 01:03 ki run mein dono fail → adv_by_campaign +
+    #    adv_performance_daily ek din purani reh gayin (FAIL CLOSED ne
+    #    bachaya, magar data late). Mintegral raat 01:00 UTC par sust hota hai.
+    "Campaign,CampaignPackage":          60,   # 10 min
+    None:                                60,   # [daily] — 10 min
 }
-DEFAULT_POLL_ATTEMPTS = 30                     # 5 min — halki reports
+DEFAULT_POLL_ATTEMPTS = 60                     # 10 min — halki reports bhi
 
 # ─── SCHEMAS ─────────────────────────────────────────────────────────────────
 def kpi():
@@ -344,13 +350,18 @@ def fetch_reporting(dimension_option):
         # 🔧 v4: aarzi masla (timeout / 5xx / hiccup) par EK dobara koshish.
         #    25-Aug ko adv_by_adtype isi wajah se poori fail hui thi jabke
         #    baqi 44 din theek the — ek retry us jaisi nakami rok deti hai.
-        if rows is None:
+        # 🔧 v4.1: EK ki jagah TEEN dobara koshish — 30s, 60s, 120s ke waqfe se.
+        #    Mintegral ka report API kabhi 10-15 min tak sust rehta hai; ek
+        #    retry us se nahi nikalti thi.
+        for wait in (30, 60, 120):
+            if rows is not None:
+                break
             log.warning(f"  ⚠️  chunk {current}..{chunk_end} fail "
-                        f"[{dimension_option or 'daily'}] — 30s baad DOBARA koshish")
-            time.sleep(30)
+                        f"[{dimension_option or 'daily'}] — {wait}s baad DOBARA koshish")
+            time.sleep(wait)
             rows = fetch_report_chunk(current, chunk_end, dimension_option)
             if rows is not None:
-                log.info(f"  ✅ retry kaamyab: {current}..{chunk_end}")
+                log.info(f"  ✅ retry kaamyab ({wait}s baad): {current}..{chunk_end}")
 
         if rows is None:
             log.error(f"  🚨 chunk {current}..{chunk_end} FAILED (dono koshish) "
@@ -786,7 +797,7 @@ def load_to_bq(client, name, rows):
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 def main():
-    log.info("🚀 Mintegral Advertiser → BigQuery COMPLETE sync v3")
+    log.info("🚀 Mintegral Advertiser → BigQuery COMPLETE sync v4.1")
     log.info(f"   Lookback: {LOOKBACK_DAYS} days")
 
     bq = get_bq_client()
