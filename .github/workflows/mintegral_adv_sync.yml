@@ -83,13 +83,17 @@ jobs:
       # ══════════════════════════════════════════════════════════════════════
       # 🩺 SELF-HEAL ① — PEHLE ki haalat yaad rakho (rollback/verify ke liye)
       # ══════════════════════════════════════════════════════════════════════
+      # 🔑 Mintegral loader 12 tables likhta hai. Skip SIRF tab jab TEENO ahem
+      #    tables par kal ka data ho — LEAST(...) sab se PURANI table deta hai.
+      #    (21-Sep: adv_by_offer taaza thi magar adv_by_campaign +
+      #     adv_performance_daily ek din purani — heal ne skip kar diya. Ab nahi.)
       - name: "🩺 Pehle ki haalat — rows aur aakhri din"
         id: before
         continue-on-error: true
         run: |
           set +e
           R=$(bq query --nouse_legacy_sql --format=csv --quiet \
-            "SELECT COUNT(*), CAST(MAX(date) AS STRING) FROM \`terafort.mintegral_adv_data.adv_by_offer\`" 2>/dev/null | tail -1)
+            "SELECT (SELECT COUNT(*) FROM \`terafort.mintegral_adv_data.adv_by_offer\`), CAST(LEAST((SELECT MAX(date) FROM \`terafort.mintegral_adv_data.adv_by_offer\`), (SELECT MAX(date) FROM \`terafort.mintegral_adv_data.adv_by_campaign\`), (SELECT MAX(date) FROM \`terafort.mintegral_adv_data.adv_performance_daily\`)) AS STRING)" 2>/dev/null | tail -1)
           ROWS=$(echo "$R" | cut -d, -f1); LAST=$(echo "$R" | cut -d, -f2)
           echo "📊 pehle: ${ROWS:-?} rows · aakhri din ${LAST:-?}"
           echo "rows=${ROWS:-0}" >> "$GITHUB_OUTPUT"
